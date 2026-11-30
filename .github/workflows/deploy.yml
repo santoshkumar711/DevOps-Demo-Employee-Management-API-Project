@@ -77,13 +77,26 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       # STEP 5:
-      # Upload the newly built JAR to the existing S3 object.
-      - name: Upload Latest JAR to S3
+      # Upload the newly built JAR to the existing S3 object and generate a Pre-Signed URL.
+      - name: Upload Latest JAR to S3 and Generate Pre-Signed URL
+        id: s3-upload
         run: |
           # Copy the application JAR from the GitHub runner to S3.
           # This replaces the existing object with the latest build.
           aws s3 cp target/employee.jar \
             "s3://${S3_BUCKET}/${S3_KEY}"
+
+          # Generate a temporary 15-minute Pre-Signed URL for EC2 instances to download via curl.
+          PRESIGNED_URL=$(aws s3 presign \
+            "s3://${S3_BUCKET}/${S3_KEY}" \
+            --expires-in 900 \
+            --region "${AWS_REGION}")
+
+          # Mask the secret URL in GitHub Actions logs.
+          echo "::add-mask::${PRESIGNED_URL}"
+
+          # Pass the Pre-Signed URL safely to the deployment step.
+          echo "jar_url=${PRESIGNED_URL}" >> "$GITHUB_OUTPUT"
 
       # STEP 6:
       # Find all instances that should receive the new application.
@@ -153,6 +166,8 @@ jobs:
       # Deploy the latest JAR to each discovered EC2 instance using SSM.
       - name: Deploy Application to Main EC2 and ASG Instances
         shell: bash
+        env:
+          JAR_PRESIGNED_URL: ${{ steps.s3-upload.outputs.jar_url }}
         run: |
           # Stop on errors, undefined variables, or failed pipeline commands.
           set -euo pipefail
@@ -161,41 +176,38 @@ jobs:
           mapfile -t TARGETS < deployment-targets.txt
 
           # Define the remote shell script that will execute on every EC2.
-          REMOTE_SCRIPT=$(cat <<'SCRIPT'
+          REMOTE_SCRIPT=$(cat <<SCRIPT
           # Stop remote execution if a command fails or a variable is undefined.
           set -eu
 
           # Define the application directory on the EC2 instance.
           APP_DIR="/opt/santosh-api/app"
           # Define the final application JAR path.
-          JAR="$APP_DIR/employee.jar"
+          JAR="\$APP_DIR/employee.jar"
           # Define the backup path for the previous application JAR.
-          BACKUP="$APP_DIR/employee.jar.previous"
+          BACKUP="\$APP_DIR/employee.jar.previous"
           # Define the temporary path for the new JAR.
           NEW_JAR="/tmp/employee.jar.new"
-          # Define the existing S3 bucket and object location.
-          S3_URI="s3://santosh-employee-app-2026/github-actions/employee.jar"
-          # Define the AWS region containing the S3 bucket.
-          AWS_REGION="ap-southeast-2"
+          # Pre-signed S3 URL passed securely from GitHub Actions.
+          DOWNLOAD_URL="${JAR_PRESIGNED_URL}"
 
           # Display a message before downloading the application.
-          echo "Downloading latest Employee API JAR from S3..."
+          echo "Downloading latest Employee API JAR using Pre-Signed URL..."
 
-          # Download the latest JAR using the EC2 instance IAM Role.
-          aws s3 cp "$S3_URI" "$NEW_JAR" \
-            --region "$AWS_REGION"
+          # Download the latest JAR using curl (no AWS CLI required on EC2).
+          curl -fL "\$DOWNLOAD_URL" -o "\$NEW_JAR"
 
           # Verify that the downloaded JAR exists and is not empty.
-          test -s "$NEW_JAR"
+          test -s "\$NEW_JAR"
 
           # Check whether a previous application JAR exists.
-          if [ -f "$JAR" ]; then
+          if [ -f "\$JAR" ]; then
             # Preserve the previous JAR for rollback.
-            cp -a "$JAR" "$BACKUP"
+            cp -a "\$JAR" "\$BACKUP"
           fi
 
           # Install the downloaded JAR with root ownership and 644 permissions.
-          install -o root -g root -m 0644 "$NEW_JAR" "$JAR"
+          install -o root -g root -m 0644 "\$NEW_JAR" "\$JAR"
 
           # Display a message before restarting the Spring Boot service.
           echo "Restarting Employee API service..."
@@ -207,7 +219,7 @@ jobs:
           HEALTHY=false
 
           # Check application health up to 24 times.
-          for attempt in $(seq 1 24); do
+          for attempt in \$(seq 1 24); do
             # Call the local health endpoint and look for status UP.
             if curl --fail --silent \
               http://localhost:8084/actuator/health \
@@ -224,13 +236,13 @@ jobs:
           done
 
           # Check whether the application failed its health checks.
-          if [ "$HEALTHY" != "true" ]; then
+          if [ "\$HEALTHY" != "true" ]; then
             # Display a rollback warning.
             echo "Health check failed. Attempting rollback."
             # Check whether a previous JAR backup is available.
-            if [ -f "$BACKUP" ]; then
+            if [ -f "\$BACKUP" ]; then
               # Restore the previous application JAR.
-              cp -a "$BACKUP" "$JAR"
+              cp -a "\$BACKUP" "\$JAR"
               # Restart the application using the previous JAR.
               systemctl restart santosh-api.service
               # Report that rollback was attempted.
@@ -244,11 +256,10 @@ jobs:
           fi
 
           # Remove the temporary JAR after successful deployment.
-          rm -f "$NEW_JAR"
+          rm -f "\$NEW_JAR"
 
           # Print a success message for this EC2 instance.
           echo "Deployment successful."
-          # End of the remote script.
           SCRIPT
           )
 
