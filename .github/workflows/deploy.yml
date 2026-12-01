@@ -98,19 +98,22 @@ jobs:
           set -eu
 
           APP_DIR="/opt/santosh-api/app"
+          BACKUP_DIR="/opt/santosh-api/backup"
           JAR="$APP_DIR/employee.jar"
-          BACKUP="$APP_DIR/employee.jar.previous"
+          BACKUP_JAR="$BACKUP_DIR/employee.jar.previous"
           NEW_JAR="/tmp/employee.jar.new"
+
+          mkdir -p "$BACKUP_DIR"
 
           # --- [A] DOWNLOAD NEW JAR ---
           echo "1. Downloading new JAR..."
           curl -fsSL "__JAR_URL__" -o "$NEW_JAR"
           test -s "$NEW_JAR"
 
-          # --- [B] BACKUP OLD JAR & VERSION ---
-          echo "2. Creating backup of current JAR and version..."
-          [ -f "$JAR" ] && cp -a "$JAR" "$BACKUP"
-          [ -f "$APP_DIR/version.txt" ] && cp -a "$APP_DIR/version.txt" "$APP_DIR/version.txt.previous"
+          # --- [B] BACKUP OLD JAR & VERSION INTO /opt/santosh-api/backup/ ---
+          echo "2. Creating backup of current JAR and version in $BACKUP_DIR..."
+          [ -f "$JAR" ] && cp -a "$JAR" "$BACKUP_JAR"
+          [ -f "$APP_DIR/version.txt" ] && cp -a "$APP_DIR/version.txt" "$BACKUP_DIR/version.txt.previous"
 
           # --- [C] INSTALL NEW JAR & UPDATE VERSION ---
           echo "3. Installing new JAR & restarting service..."
@@ -129,13 +132,13 @@ jobs:
             sleep 5
           done
 
-          # --- [E] AUTOMATIC ROLLBACK ON FAILURE ---
+          # --- [E] AUTOMATIC ROLLBACK FROM /opt/santosh-api/backup/ ---
           echo "ERROR: Health check failed! Starting automatic rollback..."
-          if [ -f "$BACKUP" ]; then
-            cp -a "$BACKUP" "$JAR"
-            [ -f "$APP_DIR/version.txt.previous" ] && cp -a "$APP_DIR/version.txt.previous" "$APP_DIR/version.txt"
+          if [ -f "$BACKUP_JAR" ]; then
+            cp -a "$BACKUP_JAR" "$JAR"
+            [ -f "$BACKUP_DIR/version.txt.previous" ] && cp -a "$BACKUP_DIR/version.txt.previous" "$APP_DIR/version.txt"
             systemctl restart santosh-api.service
-            echo "ROLLBACK COMPLETE: Previous version restored."
+            echo "ROLLBACK COMPLETE: Previous version restored from $BACKUP_DIR."
           fi
           exit 1
           EOF
