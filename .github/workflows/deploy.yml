@@ -22,11 +22,14 @@ jobs:
 
     steps:
       # =========================================================================
-      # STEP 1-5: CODE BUILD & S3 UPLOAD (Same as your working setup)
+      # STEP 1: CHECKOUT CODE
       # =========================================================================
       - name: Step 1 - Checkout Source Code
         uses: actions/checkout@v4
 
+      # =========================================================================
+      # STEP 2: SETUP JAVA 17
+      # =========================================================================
       - name: Step 2 - Set Up Java 17
         uses: actions/setup-java@v4
         with:
@@ -34,11 +37,17 @@ jobs:
           java-version: '17'
           cache: maven
 
+      # =========================================================================
+      # STEP 3: BUILD SPRING BOOT JAR
+      # =========================================================================
       - name: Step 3 - Build Spring Boot JAR
         run: |
           mvn clean package -DskipTests
           test -s target/employee.jar
 
+      # =========================================================================
+      # STEP 4: CONFIGURE AWS CREDENTIALS
+      # =========================================================================
       - name: Step 4 - Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -46,6 +55,9 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # =========================================================================
+      # STEP 5: UPLOAD JAR TO S3 & GENERATE PRE-SIGNED URL
+      # =========================================================================
       - name: Step 5 - Upload JAR to S3 & Create Pre-Signed URL
         id: s3-upload
         run: |
@@ -55,27 +67,25 @@ jobs:
           echo "jar_url=${PRESIGNED_URL}" >> "$GITHUB_OUTPUT"
 
       # =========================================================================
-      # STEP 6: TARGET DISCOVERY (Main EC2 + ASG Healthy Instances ki List Banana)
+      # STEP 6: FIND TARGET INSTANCES (Main EC2 + Healthy ASG Instances)
       # =========================================================================
       - name: Step 6 - Find Target EC2 Instances (Main + ASG)
         id: targets
         run: |
           set -euo pipefail
 
-          # 1. ASG ke saare Healthy & InService instances nikalna
           ASG_INSTANCES=$(aws autoscaling describe-auto-scaling-groups \
             --auto-scaling-group-names "$ASG_NAME" \
             --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService' && HealthStatus=='Healthy'].InstanceId" \
             --output text)
 
-          # 2. Main EC2 aur ASG instances ko ek list mein jodna (duplicates hatakar)
           ALL_IDS=$(echo "$MAIN_EC2_ID $ASG_INSTANCES" | tr ' ' '\n' | grep -v '^None$' | grep -v '^$' | sort -u | tr '\n' ' ')
 
           echo "Deployment Targets: $ALL_IDS"
           echo "instance_list=$ALL_IDS" >> "$GITHUB_OUTPUT"
 
       # =========================================================================
-      # STEP 7: DEPLOYMENT SCRIPT TAIYAR KARNA (Backup + Install + Health + Rollback)
+      # STEP 7: PREPARE DEPLOYMENT & ROLLBACK SCRIPT
       # =========================================================================
       - name: Step 7 - Prepare EC2 Deployment & Rollback Script
         id: script-prep
@@ -97,18 +107,18 @@ jobs:
           curl -fsSL "__JAR_URL__" -o "$NEW_JAR"
           test -s "$NEW_JAR"
 
-          # --- [B] BACKUP OLD JAR & VERSION (Rollback ke liye safe rakhna) ---
-          echo "2. Creating backup of current JAR..."
+          # --- [B] BACKUP OLD JAR & VERSION ---
+          echo "2. Creating backup of current JAR and version..."
           [ -f "$JAR" ] && cp -a "$JAR" "$BACKUP"
           [ -f "$APP_DIR/version.txt" ] && cp -a "$APP_DIR/version.txt" "$APP_DIR/version.txt.previous"
 
-          # --- [C] INSTALL NEW JAR & RESTART SERVICE ---
+          # --- [C] INSTALL NEW JAR & UPDATE VERSION ---
           echo "3. Installing new JAR & restarting service..."
           install -o root -g root -m 0644 "$NEW_JAR" "$JAR"
           echo "Commit: __COMMIT_ID__ | Deployed: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" > "$APP_DIR/version.txt"
           systemctl restart santosh-api.service
 
-          # --- [D] HEALTH CHECK (2 minutes tak port 8084 check karega) ---
+          # --- [D] HEALTH CHECK (Max 2 minutes) ---
           echo "4. Checking application health on port 8084..."
           for i in $(seq 1 24); do
             if curl -fs http://localhost:8084/actuator/health | grep -q '"UP"'; then
@@ -119,23 +129,29 @@ jobs:
             sleep 5
           done
 
-          # --- [E] AUTOMATIC ROLLBACK (Agar health check fail hua toh yahan aayega) ---
+          # --- [E] AUTOMATIC ROLLBACK ON FAILURE ---
           echo "ERROR: Health check failed! Starting automatic rollback..."
           if [ -f "$BACKUP" ]; then
             cp -a "$BACKUP" "$JAR"
             [ -f "$APP_DIR/version.txt.previous" ] && cp -a "$APP_DIR/version.txt.previous" "$APP_DIR/version.txt"
             systemctl restart santosh-api.service
-            echo "ROLLBACK COMPLETE: Purana version wapas chalu kar diya gaya hai."
+            echo "ROLLBACK COMPLETE: Previous version restored."
           fi
           exit 1
           EOF
 
-          # Script mein actual S3 URL aur Commit ID bharna
-          sed -i "s|__JAR_URL__|${JAR_URL}|g" deploy_on_ec2.sh
-          sed -i "s|__COMMIT_ID__|${COMMIT_ID:0:7}|g" deploy_on_ec2.sh
+          python3 -c '
+          import os
+          with open("deploy_on_ec2.sh", "r") as f:
+              data = f.read()
+          data = data.replace("__JAR_URL__", os.environ["JAR_URL"])
+          data = data.replace("__COMMIT_ID__", os.environ["COMMIT_ID"][:7])
+          with open("deploy_on_ec2.sh", "w") as f:
+              f.write(data)
+          '
 
       # =========================================================================
-      # STEP 8: ROLLING DEPLOYMENT (Ek-ek karke har EC2 par script chalana)
+      # STEP 8: ROLLING DEPLOYMENT VIA AWS SSM
       # =========================================================================
       - name: Step 8 - Execute Rolling Deployment via AWS SSM
         env:
@@ -148,7 +164,6 @@ jobs:
             echo "Deploying on EC2: $INSTANCE_ID"
             echo "--------------------------------------------------"
 
-            # Script ko JSON mein pack karke SSM se EC2 par bhejna
             PARAMS=$(jq -n --rawfile cmd deploy_on_ec2.sh '{commands: [$cmd]}')
             CMD_ID=$(aws ssm send-command \
               --instance-ids "$INSTANCE_ID" \
@@ -157,10 +172,8 @@ jobs:
               --query 'Command.CommandId' \
               --output text)
 
-            # SSM execution complete hone ka wait karna (max 5 min)
             aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" || true
 
-            # Final result check karna aur logs dikhana
             STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query 'Status' --output text)
             aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query 'StandardOutputContent' --output text
 
