@@ -1,354 +1,172 @@
-# Name displayed in the GitHub Actions workflow list.
 name: Deploy Employee API to Main EC2 and ASG
 
-# Define when this workflow should execute.
 on:
-  # Automatically run when code is pushed to master.
   push:
     branches:
       - master
-  # Allow the workflow to be started manually from GitHub Actions.
   workflow_dispatch:
 
-# Define the permissions required by this workflow.
 permissions:
-  # Allow GitHub Actions to read repository contents.
   contents: read
 
-# Define the workflow jobs.
+env:
+  AWS_REGION: ap-southeast-2
+  S3_BUCKET: santosh-employee-app-2026
+  S3_KEY: github-actions/employee.jar
+  MAIN_EC2_ID: i-0affdb06cc575967c
+  ASG_NAME: SANTOSH-EMPLOYEE-API-ASG
+
 jobs:
-  # Build the application and deploy it to AWS instances.
   build-and-deploy:
-    # Run this job on an Ubuntu GitHub-hosted runner.
     runs-on: ubuntu-latest
 
-    # Define environment variables shared by the job steps.
-    env:
-      # AWS region where our infrastructure is deployed.
-      AWS_REGION: ap-southeast-2
-      # Existing S3 bucket used to store the application JAR.
-      S3_BUCKET: santosh-employee-app-2026
-      # S3 object key where the latest JAR will be stored.
-      S3_KEY: github-actions/employee.jar
-      # Fixed ID of the main EC2 instance.
-      EC2_INSTANCE_ID: i-0affdb06cc575967c
-      # Name of the existing Auto Scaling Group.
-      ASG_NAME: SANTOSH-EMPLOYEE-API-ASG
-
-    # Define the steps executed by the job.
     steps:
-      # STEP 1:
-      # Download the source code from the GitHub repository.
-      - name: Checkout Source Code
+      # =========================================================================
+      # STEP 1-5: CODE BUILD & S3 UPLOAD (Same as your working setup)
+      # =========================================================================
+      - name: Step 1 - Checkout Source Code
         uses: actions/checkout@v4
 
-      # STEP 2:
-      # Install Java 17 on the GitHub Actions runner.
-      - name: Set Up Java 17
+      - name: Step 2 - Set Up Java 17
         uses: actions/setup-java@v4
         with:
-          # Use Amazon Corretto as the Java distribution.
           distribution: corretto
-          # Set the required Java version to 17.
           java-version: '17'
-          # Cache Maven dependencies to speed up future builds.
           cache: maven
 
-      # STEP 3:
-      # Build the Spring Boot application.
-      - name: Build Spring Boot Application
+      - name: Step 3 - Build Spring Boot JAR
         run: |
-          # Remove old build output and compile/package the application.
-          # Tests are skipped, matching the existing deployment workflow.
           mvn clean package -DskipTests
-          # Verify that target/employee.jar exists and is not empty.
           test -s target/employee.jar
 
-      # STEP 4:
-      # Configure AWS credentials from GitHub repository secrets.
-      - name: Configure AWS Credentials
+      - name: Step 4 - Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          # Read the AWS access key from GitHub Secrets.
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          # Read the AWS secret access key from GitHub Secrets.
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          # Configure the AWS CLI to use our selected region.
           aws-region: ${{ env.AWS_REGION }}
 
-      # STEP 5:
-      # Upload the newly built JAR to the existing S3 object and generate a Pre-Signed URL.
-      - name: Upload Latest JAR to S3 and Generate Pre-Signed URL
+      - name: Step 5 - Upload JAR to S3 & Create Pre-Signed URL
         id: s3-upload
         run: |
-          # Copy the application JAR from the GitHub runner to S3.
-          # This replaces the existing object with the latest build.
-          aws s3 cp target/employee.jar \
-            "s3://${S3_BUCKET}/${S3_KEY}"
-
-          # Generate a temporary 15-minute Pre-Signed URL for EC2 instances to download via curl.
-          PRESIGNED_URL=$(aws s3 presign \
-            "s3://${S3_BUCKET}/${S3_KEY}" \
-            --expires-in 900 \
-            --region "${AWS_REGION}")
-
-          # Mask the secret URL in GitHub Actions logs.
+          aws s3 cp target/employee.jar "s3://${S3_BUCKET}/${S3_KEY}"
+          PRESIGNED_URL=$(aws s3 presign "s3://${S3_BUCKET}/${S3_KEY}" --expires-in 900 --region "${AWS_REGION}")
           echo "::add-mask::${PRESIGNED_URL}"
-
-          # Pass the Pre-Signed URL safely to the deployment step.
           echo "jar_url=${PRESIGNED_URL}" >> "$GITHUB_OUTPUT"
 
-      # STEP 6:
-      # Find all instances that should receive the new application.
-      - name: Discover Main EC2 and ASG Instances
-        shell: bash
+      # =========================================================================
+      # STEP 6: TARGET DISCOVERY (Main EC2 + ASG Healthy Instances ki List Banana)
+      # =========================================================================
+      - name: Step 6 - Find Target EC2 Instances (Main + ASG)
+        id: targets
         run: |
-          # Stop if any command fails or an undefined variable is used.
           set -euo pipefail
 
-          # Display a message before querying the Auto Scaling Group.
-          echo "Discovering healthy ASG instances..."
-
-          # Query the existing ASG and return only instances that are:
-          # LifecycleState = InService
-          # HealthStatus = Healthy
-          ASG_OUTPUT=$(aws autoscaling describe-auto-scaling-groups \
+          # 1. ASG ke saare Healthy & InService instances nikalna
+          ASG_INSTANCES=$(aws autoscaling describe-auto-scaling-groups \
             --auto-scaling-group-names "$ASG_NAME" \
             --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService' && HealthStatus=='Healthy'].InstanceId" \
             --output text)
 
-          # Display the discovered ASG instance IDs.
-          echo "Discovered ASG instances: $ASG_OUTPUT"
+          # 2. Main EC2 aur ASG instances ko ek list mein jodna (duplicates hatakar)
+          ALL_IDS=$(echo "$MAIN_EC2_ID $ASG_INSTANCES" | tr ' ' '\n' | grep -v '^None$' | grep -v '^$' | sort -u | tr '\n' ' ')
 
-          # Start the deployment target list with the main EC2 instance.
-          TARGETS=("$EC2_INSTANCE_ID")
+          echo "Deployment Targets: $ALL_IDS"
+          echo "instance_list=$ALL_IDS" >> "$GITHUB_OUTPUT"
 
-          # Check whether the ASG returned any instance IDs.
-          if [ -n "$ASG_OUTPUT" ] && [ "$ASG_OUTPUT" != "None" ]; then
-            # Convert the returned instance IDs into a Bash array.
-            read -r -a ASG_IDS <<< "$ASG_OUTPUT"
-            # Add each discovered ASG instance to the deployment list.
-            for INSTANCE_ID in "${ASG_IDS[@]}"; do
-              TARGETS+=("$INSTANCE_ID")
-            done
-          fi
-
-          # Create a new list to remove duplicate instance IDs.
-          UNIQUE_TARGETS=()
-          # Create an associative array to track previously added IDs.
-          declare -A SEEN=()
-
-          # Process each main EC2 and ASG instance ID.
-          for INSTANCE_ID in "${TARGETS[@]}"; do
-            # Add the instance only if it is not already in the list.
-            if [ -n "$INSTANCE_ID" ] && [ -z "${SEEN[$INSTANCE_ID]+x}" ]; then
-              # Add the unique instance ID to the final deployment list.
-              UNIQUE_TARGETS+=("$INSTANCE_ID")
-              # Mark this instance ID as already added.
-              SEEN[$INSTANCE_ID]=1
-            fi
-          done
-
-          # Stop if no deployment target was discovered.
-          if [ "${#UNIQUE_TARGETS[@]}" -eq 0 ]; then
-            echo "ERROR: No deployment targets found."
-            exit 1
-          fi
-
-          # Print all final deployment targets.
-          echo "Final deployment targets:"
-          printf '%s\n' "${UNIQUE_TARGETS[@]}"
-
-          # Save the instance IDs for the next workflow step.
-          printf '%s\n' "${UNIQUE_TARGETS[@]}" > deployment-targets.txt
-
-      # STEP 7:
-      # Deploy the latest JAR to each discovered EC2 instance using SSM.
-      - name: Deploy Application to Main EC2 and ASG Instances
-        shell: bash
+      # =========================================================================
+      # STEP 7: DEPLOYMENT SCRIPT TAIYAR KARNA (Backup + Install + Health + Rollback)
+      # =========================================================================
+      - name: Step 7 - Prepare EC2 Deployment & Rollback Script
+        id: script-prep
         env:
-          JAR_PRESIGNED_URL: ${{ steps.s3-upload.outputs.jar_url }}
+          JAR_URL: ${{ steps.s3-upload.outputs.jar_url }}
+          COMMIT_ID: ${{ github.sha }}
         run: |
-          # Stop on errors, undefined variables, or failed pipeline commands.
-          set -euo pipefail
-
-          # Read all deployment target IDs saved by the previous step.
-          mapfile -t TARGETS < deployment-targets.txt
-
-          # Define the remote shell script that will execute on every EC2.
-          REMOTE_SCRIPT=$(cat <<SCRIPT
-          # Stop remote execution if a command fails or a variable is undefined.
+          cat << 'EOF' > deploy_on_ec2.sh
+          #!/bin/bash
           set -eu
 
-          # Define the application directory on the EC2 instance.
           APP_DIR="/opt/santosh-api/app"
-          # Define the final application JAR path.
-          JAR="\$APP_DIR/employee.jar"
-          # Define the backup path for the previous application JAR.
-          BACKUP="\$APP_DIR/employee.jar.previous"
-          # Define the temporary path for the new JAR.
+          JAR="$APP_DIR/employee.jar"
+          BACKUP="$APP_DIR/employee.jar.previous"
           NEW_JAR="/tmp/employee.jar.new"
-          # Pre-signed S3 URL passed securely from GitHub Actions.
-          DOWNLOAD_URL="${JAR_PRESIGNED_URL}"
 
-          # Display a message before downloading the application.
-          echo "Downloading latest Employee API JAR using Pre-Signed URL..."
+          # --- [A] DOWNLOAD NEW JAR ---
+          echo "1. Downloading new JAR..."
+          curl -fsSL "__JAR_URL__" -o "$NEW_JAR"
+          test -s "$NEW_JAR"
 
-          # Download the latest JAR using curl (no AWS CLI required on EC2).
-          curl -fL "\$DOWNLOAD_URL" -o "\$NEW_JAR"
+          # --- [B] BACKUP OLD JAR & VERSION (Rollback ke liye safe rakhna) ---
+          echo "2. Creating backup of current JAR..."
+          [ -f "$JAR" ] && cp -a "$JAR" "$BACKUP"
+          [ -f "$APP_DIR/version.txt" ] && cp -a "$APP_DIR/version.txt" "$APP_DIR/version.txt.previous"
 
-          # Verify that the downloaded JAR exists and is not empty.
-          test -s "\$NEW_JAR"
-
-          # Check whether a previous application JAR exists.
-          if [ -f "\$JAR" ]; then
-            # Preserve the previous JAR for rollback.
-            cp -a "\$JAR" "\$BACKUP"
-          fi
-
-          # Install the downloaded JAR with root ownership and 644 permissions.
-          install -o root -g root -m 0644 "\$NEW_JAR" "\$JAR"
-
-          # Display a message before restarting the Spring Boot service.
-          echo "Restarting Employee API service..."
-
-          # Restart the existing systemd application service.
+          # --- [C] INSTALL NEW JAR & RESTART SERVICE ---
+          echo "3. Installing new JAR & restarting service..."
+          install -o root -g root -m 0644 "$NEW_JAR" "$JAR"
+          echo "Commit: __COMMIT_ID__ | Deployed: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" > "$APP_DIR/version.txt"
           systemctl restart santosh-api.service
 
-          # Initially assume that the new application is unhealthy.
-          HEALTHY=false
-
-          # Check application health up to 24 times.
-          for attempt in \$(seq 1 24); do
-            # Call the local health endpoint and look for status UP.
-            if curl --fail --silent \
-              http://localhost:8084/actuator/health \
-              | grep -Eq '"status"[[:space:]]*:[[:space:]]*"UP"'; then
-              # Mark the application as healthy.
-              HEALTHY=true
-              # Stop checking because the health check passed.
-              break
+          # --- [D] HEALTH CHECK (2 minutes tak port 8084 check karega) ---
+          echo "4. Checking application health on port 8084..."
+          for i in $(seq 1 24); do
+            if curl -fs http://localhost:8084/actuator/health | grep -q '"UP"'; then
+              echo "SUCCESS: Application is UP and Healthy!"
+              rm -f "$NEW_JAR"
+              exit 0
             fi
-            # Display a message while waiting for application startup.
-            echo "Waiting for application health..."
-            # Wait 5 seconds before trying the health check again.
             sleep 5
           done
 
-          # Check whether the application failed its health checks.
-          if [ "\$HEALTHY" != "true" ]; then
-            # Display a rollback warning.
-            echo "Health check failed. Attempting rollback."
-            # Check whether a previous JAR backup is available.
-            if [ -f "\$BACKUP" ]; then
-              # Restore the previous application JAR.
-              cp -a "\$BACKUP" "\$JAR"
-              # Restart the application using the previous JAR.
-              systemctl restart santosh-api.service
-              # Report that rollback was attempted.
-              echo "Previous application JAR restored."
-            else
-              # Report that no previous JAR is available for rollback.
-              echo "No previous JAR backup available."
-            fi
-            # Return a failure status to GitHub Actions.
-            exit 1
+          # --- [E] AUTOMATIC ROLLBACK (Agar health check fail hua toh yahan aayega) ---
+          echo "ERROR: Health check failed! Starting automatic rollback..."
+          if [ -f "$BACKUP" ]; then
+            cp -a "$BACKUP" "$JAR"
+            [ -f "$APP_DIR/version.txt.previous" ] && cp -a "$APP_DIR/version.txt.previous" "$APP_DIR/version.txt"
+            systemctl restart santosh-api.service
+            echo "ROLLBACK COMPLETE: Purana version wapas chalu kar diya gaya hai."
           fi
+          exit 1
+          EOF
 
-          # Remove the temporary JAR after successful deployment.
-          rm -f "\$NEW_JAR"
+          # Script mein actual S3 URL aur Commit ID bharna
+          sed -i "s|__JAR_URL__|${JAR_URL}|g" deploy_on_ec2.sh
+          sed -i "s|__COMMIT_ID__|${COMMIT_ID:0:7}|g" deploy_on_ec2.sh
 
-          # Print a success message for this EC2 instance.
-          echo "Deployment successful."
-          SCRIPT
-          )
+      # =========================================================================
+      # STEP 8: ROLLING DEPLOYMENT (Ek-ek karke har EC2 par script chalana)
+      # =========================================================================
+      - name: Step 8 - Execute Rolling Deployment via AWS SSM
+        env:
+          TARGETS: ${{ steps.targets.outputs.instance_list }}
+        run: |
+          set -euo pipefail
 
-          # Process each deployment target one at a time.
-          # This avoids restarting all instances simultaneously.
-          for INSTANCE_ID in "${TARGETS[@]}"; do
-            # Print a separator and the current target instance ID.
-            echo "========================================"
-            echo "Deploying application to: $INSTANCE_ID"
-            echo "========================================"
+          for INSTANCE_ID in $TARGETS; do
+            echo "--------------------------------------------------"
+            echo "Deploying on EC2: $INSTANCE_ID"
+            echo "--------------------------------------------------"
 
-            # Convert the remote shell script into valid SSM JSON parameters.
-            PARAMETERS=$(jq -n --arg cmd "$REMOTE_SCRIPT" \
-              '{commands: [$cmd]}')
-
-            # Send the deployment script to the selected EC2 instance.
-            # AWS Systems Manager executes it using AWS-RunShellScript.
-            COMMAND_ID=$(aws ssm send-command \
+            # Script ko JSON mein pack karke SSM se EC2 par bhejna
+            PARAMS=$(jq -n --rawfile cmd deploy_on_ec2.sh '{commands: [$cmd]}')
+            CMD_ID=$(aws ssm send-command \
               --instance-ids "$INSTANCE_ID" \
               --document-name "AWS-RunShellScript" \
-              --parameters "$PARAMETERS" \
-              --comment "GitHub Actions Employee API deployment" \
+              --parameters "$PARAMS" \
               --query 'Command.CommandId' \
               --output text)
 
-            # Print the SSM command ID for troubleshooting.
-            echo "SSM Command ID: $COMMAND_ID"
+            # SSM execution complete hone ka wait karna (max 5 min)
+            aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" || true
 
-            # Initially mark this instance deployment as incomplete.
-            COMPLETED=false
+            # Final result check karna aur logs dikhana
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query 'Status' --output text)
+            aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query 'StandardOutputContent' --output text
 
-            # Poll the SSM command for up to 5 minutes.
-            for attempt in $(seq 1 60); do
-              # Retrieve the current execution status from SSM.
-              STATUS=$(aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "$INSTANCE_ID" \
-                --query 'Status' \
-                --output text 2>/dev/null || true)
-
-              # Print the current deployment status.
-              echo "$INSTANCE_ID deployment status: $STATUS"
-
-              # Check whether the deployment completed successfully.
-              if [ "$STATUS" = "Success" ]; then
-                # Display the remote script's standard output.
-                aws ssm get-command-invocation \
-                  --command-id "$COMMAND_ID" \
-                  --instance-id "$INSTANCE_ID" \
-                  --query 'StandardOutputContent' \
-                  --output text
-                # Mark the instance deployment as complete.
-                COMPLETED=true
-                # Stop polling this instance.
-                break
-              fi
-
-              # Handle SSM execution failures and cancellations.
-              case "$STATUS" in
-                # These statuses indicate that the command did not succeed.
-                Failed|TimedOut|Cancelled|Cancelling)
-                  # Display the error and standard output from the instance.
-                  aws ssm get-command-invocation \
-                    --command-id "$COMMAND_ID" \
-                    --instance-id "$INSTANCE_ID" \
-                    --query '{Status:Status,Error:StandardErrorContent,Output:StandardOutputContent}' \
-                    --output json || true
-                  # Stop the workflow when an instance deployment fails.
-                  echo "Deployment failed on $INSTANCE_ID"
-                  exit 1
-                  ;;
-              esac
-
-              # Wait 5 seconds before checking the SSM status again.
-              sleep 5
-            done
-
-            # Check whether the deployment completed within the polling limit.
-            if [ "$COMPLETED" != "true" ]; then
-              # Stop the workflow if this instance timed out.
-              echo "Deployment timed out on $INSTANCE_ID"
+            if [ "$STATUS" != "Success" ]; then
+              echo "FAILED on $INSTANCE_ID (Status: $STATUS)"
+              aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query 'StandardErrorContent' --output text
               exit 1
             fi
-
-            # Report success before moving to the next EC2 instance.
-            echo "Deployment successful on $INSTANCE_ID"
           done
-
-          # Display the final message after all targets succeed.
-          echo "========================================"
-          echo "All deployment targets completed successfully."
-          echo "========================================"
