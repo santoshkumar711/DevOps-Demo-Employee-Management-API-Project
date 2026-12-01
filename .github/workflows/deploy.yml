@@ -85,7 +85,7 @@ jobs:
           echo "instance_list=$ALL_IDS" >> "$GITHUB_OUTPUT"
 
       # =========================================================================
-      # STEP 7: PREPARE DEPLOYMENT & ROLLBACK SCRIPT
+      # STEP 7: PREPARE DEPLOYMENT & ROLLBACK SCRIPT (IST Time + Backup Folder)
       # =========================================================================
       - name: Step 7 - Prepare EC2 Deployment & Rollback Script
         id: script-prep
@@ -110,15 +110,15 @@ jobs:
           curl -fsSL "__JAR_URL__" -o "$NEW_JAR"
           test -s "$NEW_JAR"
 
-          # --- [B] BACKUP OLD JAR & VERSION INTO /opt/santosh-api/backup/ ---
+          # --- [B] BACKUP OLD JAR & VERSION (IST) INTO /opt/santosh-api/backup/ ---
           echo "2. Creating backup of current JAR and version in $BACKUP_DIR..."
           [ -f "$JAR" ] && cp -a "$JAR" "$BACKUP_JAR"
           [ -f "$APP_DIR/version.txt" ] && cp -a "$APP_DIR/version.txt" "$BACKUP_DIR/version.txt.previous"
 
-          # --- [C] INSTALL NEW JAR & UPDATE VERSION ---
+          # --- [C] INSTALL NEW JAR & WRITE IST VERSION ---
           echo "3. Installing new JAR & restarting service..."
           install -o root -g root -m 0644 "$NEW_JAR" "$JAR"
-          echo "Commit: __COMMIT_ID__ | Deployed: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" > "$APP_DIR/version.txt"
+          echo "Commit: __COMMIT_ID__ | Deployed: $(TZ='Asia/Kolkata' date '+%Y-%m-%d %I:%M:%S %p IST')" > "$APP_DIR/version.txt"
           systemctl restart santosh-api.service
 
           # --- [D] HEALTH CHECK (Max 2 minutes) ---
