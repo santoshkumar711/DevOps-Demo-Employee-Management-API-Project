@@ -1,4 +1,4 @@
-name: Deploy Employee API to Main EC2 and ASG
+name: Blue/Green Deploy Employee API (Zero-Cost S3 Gateway)
 
 on:
   push:
@@ -6,48 +6,43 @@ on:
       - master
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 env:
   AWS_REGION: ap-southeast-2
   S3_BUCKET: santosh-employee-app-2026
   S3_KEY: github-actions/employee.jar
-  MAIN_EC2_ID: i-0affdb06cc575967c
-  ASG_NAME: SANTOSH-EMPLOYEE-API-ASG
+  S3_VERSION_KEY: github-actions/version.txt
+  ALB_NAME: santosh-employee-alb
+  TG_BLUE_NAME: TG-BLUE
+  TG_GREEN_NAME: TG-GREEN
+  ASG_BLUE_NAME: SANTOSH-ASG-BLUE
+  ASG_GREEN_NAME: SANTOSH-ASG-GREEN
 
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
 
     steps:
-      # =========================================================================
-      # STEP 1: CHECKOUT CODE
-      # =========================================================================
-      - name: Step 1 - Checkout Source Code
+      # STEP 1: GitHub se latest code download karta hai
+      - name: Step 1 - Checkout Code
         uses: actions/checkout@v4
 
-      # =========================================================================
-      # STEP 2: SETUP JAVA 17
-      # =========================================================================
-      - name: Step 2 - Set Up Java 17
+      # STEP 2: Java 17 (Amazon Corretto) aur Maven cache setup karta hai
+      - name: Step 2 - Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: corretto
           java-version: '17'
           cache: maven
 
-      # =========================================================================
-      # STEP 3: BUILD SPRING BOOT JAR
-      # =========================================================================
+      # STEP 3: Maven build (fail hua toh pipeline yahi ruk jayegi)
       - name: Step 3 - Build Spring Boot JAR
         run: |
+          set -euo pipefail
           mvn clean package -DskipTests
-          test -s target/employee.jar
+          JAR_FILE=$(ls target/*.jar | grep -v 'original-' | head -n 1)
+          cp "$JAR_FILE" employee.jar
 
-      # =========================================================================
-      # STEP 4: CONFIGURE AWS CREDENTIALS
-      # =========================================================================
+      # STEP 4: AWS Login
       - name: Step 4 - Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -55,134 +50,148 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # =========================================================================
-      # STEP 5: UPLOAD JAR TO S3 & GENERATE PRE-SIGNED URL
-      # =========================================================================
-      - name: Step 5 - Upload JAR to S3 & Create Pre-Signed URL
-        id: s3-upload
-        run: |
-          aws s3 cp target/employee.jar "s3://${S3_BUCKET}/${S3_KEY}"
-          PRESIGNED_URL=$(aws s3 presign "s3://${S3_BUCKET}/${S3_KEY}" --expires-in 900 --region "${AWS_REGION}")
-          echo "::add-mask::${PRESIGNED_URL}"
-          echo "jar_url=${PRESIGNED_URL}" >> "$GITHUB_OUTPUT"
-
-      # =========================================================================
-      # STEP 6: FIND TARGET INSTANCES (Main EC2 + Healthy ASG Instances)
-      # =========================================================================
-      - name: Step 6 - Find Target EC2 Instances (Main + ASG)
-        id: targets
+      # STEP 5: Nayi JAR + Git Commit ID & IST Time wali version.txt upload karta hai
+      - name: Step 5 - Upload Latest JAR & Version Metadata to S3
         run: |
           set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          DEPLOY_TIME="$(TZ='Asia/Kolkata' date '+%Y-%m-%d %I:%M:%S %p IST')"
+          printf "Commit: %s\nDeployed: %s\n" "$SHORT_SHA" "$DEPLOY_TIME" > version.txt
 
-          ASG_INSTANCES=$(aws autoscaling describe-auto-scaling-groups \
-            --auto-scaling-group-names "$ASG_NAME" \
-            --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService' && HealthStatus=='Healthy'].InstanceId" \
+          aws s3 cp "s3://${S3_BUCKET}/${S3_VERSION_KEY}" "s3://${S3_BUCKET}/github-actions/version.txt.previous" || true
+          aws s3 cp employee.jar "s3://${S3_BUCKET}/${S3_KEY}"
+          aws s3 cp version.txt "s3://${S3_BUCKET}/${S3_VERSION_KEY}"
+          echo "Uploaded JAR and version.txt (Commit: $SHORT_SHA, Time: $DEPLOY_TIME)!"
+
+      # STEP 6: Live environment detect karta hai aur inactive ko target banata hai
+      - name: Step 6 - Detect Active & Target Environment (BLUE/GREEN)
+        id: target
+        run: |
+          set -euo pipefail
+          ALB_ARN=$(aws elbv2 describe-load-balancers \
+            --names "$ALB_NAME" \
+            --query "LoadBalancers[0].LoadBalancerArn" \
             --output text)
 
-          ALL_IDS=$(echo "$MAIN_EC2_ID $ASG_INSTANCES" | tr ' ' '\n' | grep -v '^None$' | grep -v '^$' | sort -u | tr '\n' ' ')
+          LISTENER_ARN=$(aws elbv2 describe-listeners \
+            --load-balancer-arn "$ALB_ARN" \
+            --query "Listeners[?Port==\`80\`].ListenerArn | [0]" \
+            --output text)
 
-          echo "Deployment Targets: $ALL_IDS"
-          echo "instance_list=$ALL_IDS" >> "$GITHUB_OUTPUT"
+          LIVE_TG=$(aws elbv2 describe-listeners \
+            --listener-arns "$LISTENER_ARN" \
+            --query "Listeners[0].DefaultActions[0].TargetGroupArn" \
+            --output text)
 
-      # =========================================================================
-      # STEP 7: PREPARE DEPLOYMENT & ROLLBACK SCRIPT (IST Time + Backup Folder)
-      # =========================================================================
-      - name: Step 7 - Prepare EC2 Deployment & Rollback Script
-        id: script-prep
+          BLUE_ARN=$(aws elbv2 describe-target-groups --names "$TG_BLUE_NAME" --query "TargetGroups[0].TargetGroupArn" --output text)
+          GREEN_ARN=$(aws elbv2 describe-target-groups --names "$TG_GREEN_NAME" --query "TargetGroups[0].TargetGroupArn" --output text)
+
+          echo "listener_arn=$LISTENER_ARN" >> "$GITHUB_OUTPUT"
+
+          if [ "$LIVE_TG" = "$BLUE_ARN" ]; then
+            echo "Live is BLUE -> Deploying to GREEN"
+            echo "target_env=GREEN" >> "$GITHUB_OUTPUT"
+            echo "old_asg=$ASG_BLUE_NAME" >> "$GITHUB_OUTPUT"
+            echo "target_asg=$ASG_GREEN_NAME" >> "$GITHUB_OUTPUT"
+            echo "target_tg_arn=$GREEN_ARN" >> "$GITHUB_OUTPUT"
+          else
+            echo "Live is GREEN -> Deploying to BLUE"
+            echo "target_env=BLUE" >> "$GITHUB_OUTPUT"
+            echo "old_asg=$ASG_GREEN_NAME" >> "$GITHUB_OUTPUT"
+            echo "target_asg=$ASG_BLUE_NAME" >> "$GITHUB_OUTPUT"
+            echo "target_tg_arn=$BLUE_ARN" >> "$GITHUB_OUTPUT"
+          fi
+
+      # STEP 7: Inactive ASG ko Desired=1 karta hai aur real ALB 'healthy' hone ka wait karta hai
+      - name: Step 7 - Scale Up Target ASG & Wait for ALB Health Check
+        id: scale_up
         env:
-          JAR_URL: ${{ steps.s3-upload.outputs.jar_url }}
-          COMMIT_ID: ${{ github.sha }}
+          TARGET_ASG: ${{ steps.target.outputs.target_asg }}
+          TARGET_TG_ARN: ${{ steps.target.outputs.target_tg_arn }}
+          TARGET_ENV: ${{ steps.target.outputs.target_env }}
         run: |
-          cat << 'EOF' > deploy_on_ec2.sh
-          #!/bin/bash
-          set -eu
+          set -euo pipefail
+          echo "started=true" >> "$GITHUB_OUTPUT"
 
-          APP_DIR="/opt/santosh-api/app"
-          BACKUP_DIR="/opt/santosh-api/backup"
-          JAR="$APP_DIR/employee.jar"
-          BACKUP_JAR="$BACKUP_DIR/employee.jar.previous"
-          NEW_JAR="/tmp/employee.jar.new"
+          echo "Scaling up $TARGET_ENV ($TARGET_ASG) to Desired=1..."
+          aws autoscaling set-desired-capacity \
+            --auto-scaling-group-name "$TARGET_ASG" \
+            --desired-capacity 1
 
-          mkdir -p "$BACKUP_DIR"
+          echo "Waiting for InService instance in $TARGET_ASG..."
+          INSTANCE_ID=""
+          for i in $(seq 1 36); do
+            INSTANCE_ID=$(aws autoscaling describe-auto-scaling-groups \
+              --auto-scaling-group-names "$TARGET_ASG" \
+              --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId | [0]" \
+              --output text)
+            if [ -n "$INSTANCE_ID" ] && [ "$INSTANCE_ID" != "None" ]; then
+              echo "Found InService instance: $INSTANCE_ID"
+              break
+            fi
+            sleep 5
+          done
 
-          # --- [A] DOWNLOAD NEW JAR ---
-          echo "1. Downloading new JAR..."
-          curl -fsSL "__JAR_URL__" -o "$NEW_JAR"
-          test -s "$NEW_JAR"
+          if [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" = "None" ]; then
+            echo "ERROR: Timed out waiting for InService instance."
+            exit 1
+          fi
 
-          # --- [B] BACKUP OLD JAR & VERSION (IST) INTO /opt/santosh-api/backup/ ---
-          echo "2. Creating backup of current JAR and version in $BACKUP_DIR..."
-          [ -f "$JAR" ] && cp -a "$JAR" "$BACKUP_JAR"
-          [ -f "$APP_DIR/version.txt" ] && cp -a "$APP_DIR/version.txt" "$BACKUP_DIR/version.txt.previous"
-
-          # --- [C] INSTALL NEW JAR & WRITE IST VERSION ---
-          echo "3. Installing new JAR & restarting service..."
-          install -o root -g root -m 0644 "$NEW_JAR" "$JAR"
-          echo "Commit: __COMMIT_ID__ | Deployed: $(TZ='Asia/Kolkata' date '+%Y-%m-%d %I:%M:%S %p IST')" > "$APP_DIR/version.txt"
-          systemctl restart santosh-api.service
-
-          # --- [D] HEALTH CHECK (Max 2 minutes) ---
-          echo "4. Checking application health on port 8084..."
-          for i in $(seq 1 24); do
-            if curl -fs http://localhost:8084/actuator/health | grep -q '"UP"'; then
-              echo "SUCCESS: Application is UP and Healthy!"
-              rm -f "$NEW_JAR"
+          echo "Waiting for $INSTANCE_ID to become HEALTHY in $TARGET_ENV..."
+          for i in $(seq 1 36); do
+            HEALTH=$(aws elbv2 describe-target-health \
+              --target-group-arn "$TARGET_TG_ARN" \
+              --query "TargetHealthDescriptions[?Target.Id=='$INSTANCE_ID'].TargetHealth.State | [0]" \
+              --output text)
+            echo "Attempt $i/36: ALB Health = $HEALTH"
+            if [ "$HEALTH" = "healthy" ]; then
+              echo "SUCCESS: $INSTANCE_ID is HEALTHY in $TARGET_ENV!"
               exit 0
             fi
             sleep 5
           done
 
-          # --- [E] AUTOMATIC ROLLBACK FROM /opt/santosh-api/backup/ ---
-          echo "ERROR: Health check failed! Starting automatic rollback..."
-          if [ -f "$BACKUP_JAR" ]; then
-            cp -a "$BACKUP_JAR" "$JAR"
-            [ -f "$BACKUP_DIR/version.txt.previous" ] && cp -a "$BACKUP_DIR/version.txt.previous" "$APP_DIR/version.txt"
-            systemctl restart santosh-api.service
-            echo "ROLLBACK COMPLETE: Previous version restored from $BACKUP_DIR."
-          fi
+          echo "ERROR: Target did not become healthy."
           exit 1
-          EOF
 
-          python3 -c '
-          import os
-          with open("deploy_on_ec2.sh", "r") as f:
-              data = f.read()
-          data = data.replace("__JAR_URL__", os.environ["JAR_URL"])
-          data = data.replace("__COMMIT_ID__", os.environ["COMMIT_ID"][:7])
-          with open("deploy_on_ec2.sh", "w") as f:
-              f.write(data)
-          '
-
-      # =========================================================================
-      # STEP 8: ROLLING DEPLOYMENT VIA AWS SSM
-      # =========================================================================
-      - name: Step 8 - Execute Rolling Deployment via AWS SSM
+      # STEP 8: Healthy hote hi ALB traffic switch karta hai aur purane ASG ko Desired=0 karta hai
+      - name: Step 8 - Switch ALB Traffic & Scale Down Old ASG
+        id: switch
         env:
-          TARGETS: ${{ steps.targets.outputs.instance_list }}
+          LISTENER_ARN: ${{ steps.target.outputs.listener_arn }}
+          TARGET_TG_ARN: ${{ steps.target.outputs.target_tg_arn }}
+          TARGET_ENV: ${{ steps.target.outputs.target_env }}
+          OLD_ASG: ${{ steps.target.outputs.old_asg }}
         run: |
           set -euo pipefail
+          echo "Switching ALB HTTP:80 traffic to $TARGET_ENV..."
+          aws elbv2 modify-listener \
+            --listener-arn "$LISTENER_ARN" \
+            --default-actions Type=forward,TargetGroupArn="$TARGET_TG_ARN"
 
-          for INSTANCE_ID in $TARGETS; do
-            echo "--------------------------------------------------"
-            echo "Deploying on EC2: $INSTANCE_ID"
-            echo "--------------------------------------------------"
+          echo "switched=true" >> "$GITHUB_OUTPUT"
 
-            PARAMS=$(jq -n --rawfile cmd deploy_on_ec2.sh '{commands: [$cmd]}')
-            CMD_ID=$(aws ssm send-command \
-              --instance-ids "$INSTANCE_ID" \
-              --document-name "AWS-RunShellScript" \
-              --parameters "$PARAMS" \
-              --query 'Command.CommandId' \
-              --output text)
+          echo "Waiting 15 seconds for in-flight requests to drain..."
+          sleep 15
 
-            aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" || true
+          echo "Scaling down old ASG ($OLD_ASG) to Desired=0..."
+          aws autoscaling set-desired-capacity \
+            --auto-scaling-group-name "$OLD_ASG" \
+            --desired-capacity 0
 
-            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query 'Status' --output text)
-            aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query 'StandardOutputContent' --output text
+          echo "Blue/Green Deployment COMPLETE at $(TZ=Asia/Kolkata date '+%Y-%m-%d %I:%M:%S %p IST')!"
 
-            if [ "$STATUS" != "Success" ]; then
-              echo "FAILED on $INSTANCE_ID (Status: $STATUS)"
-              aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query 'StandardErrorContent' --output text
-              exit 1
-            fi
-          done
+      # ROLLBACK / SAFETY CLEANUP: Agar Step 7 start hone ke baad aur traffic switch hone se pehle
+      # kuch bhi FAIL ya CANCEL ho jaye, toh naye TARGET_ASG ko apne aap Desired=0 kar dega
+      - name: Safety Rollback - Scale Down Failed Target ASG
+        if: (failure() || cancelled()) && steps.scale_up.outputs.started == 'true' && steps.switch.outputs.switched != 'true'
+        env:
+          TARGET_ASG: ${{ steps.target.outputs.target_asg }}
+          TARGET_ENV: ${{ steps.target.outputs.target_env }}
+        run: |
+          echo "Deployment failed or was cancelled before traffic switch!"
+          echo "Rolling back: Scaling $TARGET_ENV ($TARGET_ASG) back to Desired=0..."
+          aws autoscaling set-desired-capacity \
+            --auto-scaling-group-name "$TARGET_ASG" \
+            --desired-capacity 0
+          echo "Rollback complete. Live environment was NOT touched."

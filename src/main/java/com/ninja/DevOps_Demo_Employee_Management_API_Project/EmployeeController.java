@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.ModelAndView; // CHANGE: @RestController ke andar se HTML page forward karne ke liye ModelAndView import kiya
 
 @RestController
 public class EmployeeController {
@@ -22,7 +23,12 @@ public class EmployeeController {
 	EmployeeRepository erepo;
 	Logger logger = LoggerFactory.getLogger(EmployeeController.class);
 
-	@RequestMapping("/employee")
+	@GetMapping("/employee") // CHANGE: Port 8082 par http://localhost:8082/employee kholne par UI serve karega
+	public ModelAndView employeeUi() {
+		return new ModelAndView("redirect:/employee.html"); // CHANGE: forward ki jagah redirect use kiya taaki static handler seedha employee.html load kare
+	}
+
+	@RequestMapping("/employee/info") // CHANGE: Purane "/employee" test route ko "/employee/info" par shift kiya taaki UI route se conflict na ho
 	public String test() {
 		logger.info("this is test info");
 		logger.warn("logger test warn");
@@ -51,6 +57,12 @@ public class EmployeeController {
 		logger.debug("logger all debug");
 		logger.trace("logger all trace");
 		return erepo.findAll();
+	}
+
+	@GetMapping("/{id:\\d+}") // CHANGE: Sirf numbers (/1, /2) match karega; /employee.html ya /favicon.ico par 400 Whitelabel error nahi aayega
+	public Employee getById(@PathVariable int id) {
+		logger.info("this is get/id info");
+		return erepo.findById(id).orElseThrow(() -> new RuntimeException("Employee not found: " + id));
 	}
 
 	@PutMapping("/update/{id}")
