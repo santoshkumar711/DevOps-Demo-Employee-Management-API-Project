@@ -3,7 +3,7 @@ name: Blue/Green Deploy Employee API (ALB + Dual ASG)
 on:
   push:
     branches:
-      - main
+      - master
   workflow_dispatch:
 
 # Aapke exact purane clean env variables (koi hardcoded ARN nahi)
