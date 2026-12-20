@@ -58,6 +58,7 @@ jobs:
           DEPLOY_TIME="$(TZ='Asia/Kolkata' date '+%Y-%m-%d %I:%M:%S %p IST')"
           printf "Commit: %s\nDeployed: %s\n" "$SHORT_SHA" "$DEPLOY_TIME" > version.txt
 
+          aws s3 cp "s3://${S3_BUCKET}/${S3_VERSION_KEY}" "s3://${S3_BUCKET}/github-actions/version.txt.previous" || true
           aws s3 cp employee.jar "s3://${S3_BUCKET}/${S3_KEY}"
           aws s3 cp version.txt "s3://${S3_BUCKET}/${S3_VERSION_KEY}"
           echo "Uploaded JAR and version.txt (Commit: $SHORT_SHA, Time: $DEPLOY_TIME)!"
