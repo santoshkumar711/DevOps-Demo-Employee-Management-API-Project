@@ -3,12 +3,10 @@ name: Blue/Green Deploy Employee API (ALB + Dual ASG)
 on:
   push:
     branches:
-      - master
+      - main
   workflow_dispatch:
 
-permissions:
-  contents: read
-
+# Aapke exact purane clean env variables (koi hardcoded ARN nahi)
 env:
   AWS_REGION: ap-southeast-2
   S3_BUCKET: santosh-employee-app-2026
@@ -24,33 +22,28 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # =========================================================================
-      # STEP 1: CHECKOUT SOURCE CODE
-      # =========================================================================
-      - name: Step 1 - Checkout Source Code
+      # STEP 1: GitHub repository se latest code runner par download karta hai
+      - name: Step 1 - Checkout Code
         uses: actions/checkout@v4
 
-      # =========================================================================
-      # STEP 2: SETUP JAVA 17 (Amazon Corretto + Maven Cache)
-      # =========================================================================
-      - name: Step 2 - Set Up Java 17
+      # STEP 2: Runner par Java 17 (Amazon Corretto) aur Maven cache setup karta hai
+      - name: Step 2 - Setup Java 17 (Amazon Corretto)
         uses: actions/setup-java@v4
         with:
           distribution: corretto
           java-version: '17'
           cache: maven
 
-      # =========================================================================
-      # STEP 3: BUILD SPRING BOOT JAR
-      # =========================================================================
-      - name: Step 3 - Build Spring Boot JAR
+      # STEP 3: Maven se project build karke runnable JAR ko employee.jar naam se copy karta hai
+      - name: Step 3 - Build JAR with Maven
         run: |
+          set -euo pipefail
           mvn clean package -DskipTests
-          test -s target/employee.jar
+          JAR_FILE=$(ls target/*.jar | grep -v 'original-' | head -n 1)
+          echo "Built JAR file: $JAR_FILE"
+          cp "$JAR_FILE" employee.jar
 
-      # =========================================================================
-      # STEP 4: CONFIGURE AWS CREDENTIALS
-      # =========================================================================
+      # STEP 4: GitHub Secrets use karke AWS account se connect hota hai
       - name: Step 4 - Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -58,26 +51,28 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # =========================================================================
-      # STEP 5: UPLOAD LATEST JAR TO S3
-      # (Launch Template User Data naye instance boot par yahi se JAR pull karega)
-      # =========================================================================
-      - name: Step 5 - Upload Latest JAR to S3
-        run: |
-          echo "Uploading target/employee.jar to s3://${S3_BUCKET}/${S3_KEY}..."
-          aws s3 cp target/employee.jar "s3://${S3_BUCKET}/${S3_KEY}"
-          echo "Upload complete! (Commit: ${GITHUB_SHA::7} | Time: $(TZ='Asia/Kolkata' date '+%Y-%m-%d %I:%M:%S %p IST'))"
-
-      # =========================================================================
-      # STEP 6: DETECT LIVE ENVIRONMENT & SELECT TARGET (BLUE vs GREEN)
-      # (ALB listener abhi jis TG par hai, uske opposite ASG par deploy hoga)
-      # =========================================================================
-      - name: Step 6 - Detect Active ALB Target Group (Blue vs Green)
-        id: bg-detect
+      # STEP 5: Nayi employee.jar ko S3 mein upload karta hai aur 15-min valid Pre-signed URL banata hai
+      # (Private EC2 par AWS CLI ya internet ki zaroorat na pade, isliye Pre-signed URL + curl use kar rahe hain)
+      - name: Step 5 - Upload JAR to S3 & Generate Pre-signed URL
+        id: s3
         run: |
           set -euo pipefail
+          echo "Uploading employee.jar to s3://${S3_BUCKET}/${S3_KEY}..."
+          aws s3 cp employee.jar "s3://${S3_BUCKET}/${S3_KEY}"
 
-          # ALB ARN aur HTTP:80 Listener ARN fetch karein
+          echo "Generating S3 Pre-signed URL (valid for 15 minutes)..."
+          PRESIGNED_URL=$(aws s3 presign "s3://${S3_BUCKET}/${S3_KEY}" --expires-in 900)
+
+          echo "::add-mask::$PRESIGNED_URL"
+          echo "presigned_url=$PRESIGNED_URL" >> "$GITHUB_OUTPUT"
+
+      # STEP 6: ALB_NAME se Listener ARN aur TG-BLUE/TG-GREEN ARNs auto-fetch karta hai,
+      # aur decide karta hai ki abhi BLUE live hai ya GREEN
+      - name: Step 6 - Detect Active & Target Environment (BLUE/GREEN)
+        id: target
+        run: |
+          set -euo pipefail
+          # ALB_NAME se ALB ARN aur HTTP:80 Listener ARN dynamically nikalta hai
           ALB_ARN=$(aws elbv2 describe-load-balancers \
             --names "$ALB_NAME" \
             --query "LoadBalancers[0].LoadBalancerArn" \
@@ -85,128 +80,174 @@ jobs:
 
           LISTENER_ARN=$(aws elbv2 describe-listeners \
             --load-balancer-arn "$ALB_ARN" \
-            --query "Listeners[?Port==\`80\`].ListenerArn" \
+            --query "Listeners[?Port==\`80\`].ListenerArn | [0]" \
             --output text)
 
-          # Dono Target Group ARNs fetch karein
-          TG_BLUE_ARN=$(aws elbv2 describe-target-groups \
-            --names "$TG_BLUE_NAME" \
-            --query "TargetGroups[0].TargetGroupArn" \
-            --output text)
-
-          TG_GREEN_ARN=$(aws elbv2 describe-target-groups \
-            --names "$TG_GREEN_NAME" \
-            --query "TargetGroups[0].TargetGroupArn" \
-            --output text)
-
-          # Check karein ki abhi live traffic kis Target Group par ja raha hai
-          ACTIVE_TG_ARN=$(aws elbv2 describe-listeners \
+          # Current live Target Group ARN check karta hai
+          LIVE_TG=$(aws elbv2 describe-listeners \
             --listener-arns "$LISTENER_ARN" \
             --query "Listeners[0].DefaultActions[0].TargetGroupArn" \
             --output text)
 
-          if [ "$ACTIVE_TG_ARN" = "$TG_GREEN_ARN" ]; then
-            TARGET_COLOR="BLUE"
-            TARGET_ASG="$ASG_BLUE_NAME"
-            TARGET_TG_ARN="$TG_BLUE_ARN"
-            OLD_ASG="$ASG_GREEN_NAME"
+          BLUE_ARN=$(aws elbv2 describe-target-groups --names "$TG_BLUE_NAME" --query "TargetGroups[0].TargetGroupArn" --output text)
+          GREEN_ARN=$(aws elbv2 describe-target-groups --names "$TG_GREEN_NAME" --query "TargetGroups[0].TargetGroupArn" --output text)
+
+          echo "ALB Listener ARN: $LISTENER_ARN"
+          echo "Current Live Target Group ARN: $LIVE_TG"
+          echo "listener_arn=$LISTENER_ARN" >> "$GITHUB_OUTPUT"
+
+          if [ "$LIVE_TG" = "$BLUE_ARN" ]; then
+            echo "Live is BLUE -> Deploying to GREEN"
+            echo "active_env=BLUE" >> "$GITHUB_OUTPUT"
+            echo "target_env=GREEN" >> "$GITHUB_OUTPUT"
+            echo "old_asg=$ASG_BLUE_NAME" >> "$GITHUB_OUTPUT"
+            echo "target_asg=$ASG_GREEN_NAME" >> "$GITHUB_OUTPUT"
+            echo "target_tg_arn=$GREEN_ARN" >> "$GITHUB_OUTPUT"
           else
-            TARGET_COLOR="GREEN"
-            TARGET_ASG="$ASG_GREEN_NAME"
-            TARGET_TG_ARN="$TG_GREEN_ARN"
-            OLD_ASG="$ASG_BLUE_NAME"
+            echo "Live is GREEN -> Deploying to BLUE"
+            echo "active_env=GREEN" >> "$GITHUB_OUTPUT"
+            echo "target_env=BLUE" >> "$GITHUB_OUTPUT"
+            echo "old_asg=$ASG_GREEN_NAME" >> "$GITHUB_OUTPUT"
+            echo "target_asg=$ASG_BLUE_NAME" >> "$GITHUB_OUTPUT"
+            echo "target_tg_arn=$BLUE_ARN" >> "$GITHUB_OUTPUT"
           fi
 
-          echo "Current Live Traffic: $([ "$ACTIVE_TG_ARN" = "$TG_GREEN_ARN" ] && echo "GREEN" || echo "BLUE")"
-          echo "Deploying New Version To: $TARGET_COLOR ($TARGET_ASG)"
-          echo "Old ASG (will scale to 0 after switch): $OLD_ASG"
-
-          {
-            echo "listener_arn=$LISTENER_ARN"
-            echo "target_color=$TARGET_COLOR"
-            echo "target_asg=$TARGET_ASG"
-            echo "target_tg_arn=$TARGET_TG_ARN"
-            echo "old_asg=$OLD_ASG"
-          } >> "$GITHUB_OUTPUT"
-
-      # =========================================================================
-      # STEP 7: SCALE UP INACTIVE ASG (Desired = 1)
-      # (Naya EC2 boot hoga aur S3 se latest employee.jar download karke start hoga)
-      # =========================================================================
-      - name: Step 7 - Scale Up Target ASG (${{ steps.bg-detect.outputs.target_color }})
+      # STEP 7: Inactive (Target) ASG ko 0 se 1 instance par scale up karta hai aur Instance ID nikalta hai
+      - name: Step 7 - Scale Up Target ASG & Get Instance ID
+        env:
+          TARGET_ASG: ${{ steps.target.outputs.target_asg }}
+          TARGET_ENV: ${{ steps.target.outputs.target_env }}
         run: |
           set -euo pipefail
-          TARGET_ASG="${{ steps.bg-detect.outputs.target_asg }}"
-
-          echo "Scaling up $TARGET_ASG to Desired=1..."
-          aws autoscaling update-auto-scaling-group \
+          echo "Scaling up $TARGET_ENV ($TARGET_ASG) to Desired=1..."
+          aws autoscaling set-desired-capacity \
             --auto-scaling-group-name "$TARGET_ASG" \
             --desired-capacity 1
 
-      # =========================================================================
-      # STEP 8: WAIT FOR TARGET GROUP HEALTH CHECK (Zero-Downtime Guard)
-      # (Max ~5 min wait; jab tak /actuator/health UP na ho, traffic switch nahi hoga)
-      # =========================================================================
-      - name: Step 8 - Wait for Healthy Instance in ${{ steps.bg-detect.outputs.target_color }}
-        run: |
-          set -euo pipefail
-          TARGET_TG_ARN="${{ steps.bg-detect.outputs.target_tg_arn }}"
-          TARGET_ASG="${{ steps.bg-detect.outputs.target_asg }}"
-
-          echo "Waiting for target in $TARGET_TG_ARN to become 'healthy'..."
-          for i in $(seq 1 30); do
-            HEALTHY_COUNT=$(aws elbv2 describe-target-health \
-              --target-group-arn "$TARGET_TG_ARN" \
-              --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" \
+          echo "Waiting for InService instance in $TARGET_ASG..."
+          for i in $(seq 1 36); do
+            INSTANCE_ID=$(aws autoscaling describe-auto-scaling-groups \
+              --auto-scaling-group-names "$TARGET_ASG" \
+              --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId | [0]" \
               --output text)
 
-            echo "Attempt $i/30 - Healthy targets: $HEALTHY_COUNT"
-
-            if [ "$HEALTHY_COUNT" -ge 1 ]; then
-              echo "SUCCESS: New ${{ steps.bg-detect.outputs.target_color }} instance is HEALTHY!"
-              exit 0
+            if [ -n "$INSTANCE_ID" ] && [ "$INSTANCE_ID" != "None" ]; then
+              echo "Found InService instance: $INSTANCE_ID"
+              echo "instance_id=$INSTANCE_ID" >> "$GITHUB_ENV"
+              break
             fi
-            sleep 10
+            echo "Attempt $i/36: Instance not InService yet..."
+            sleep 5
           done
 
-          # --- [ROLLBACK] AGAR HEALTH CHECK FAIL HO TOH NAYE ASG KO 0 KAR DO ---
-          echo "ERROR: Health check failed! Rolling back $TARGET_ASG to Desired=0..."
-          aws autoscaling update-auto-scaling-group \
-            --auto-scaling-group-name "$TARGET_ASG" \
-            --desired-capacity 0
-          echo "Live traffic was NOT switched. Old environment is still serving traffic safely."
+          if [ -z "${INSTANCE_ID:-}" ] || [ "$INSTANCE_ID" = "None" ]; then
+            echo "ERROR: Timed out waiting for InService instance in $TARGET_ASG"
+            exit 1
+          fi
+
+      # STEP 8: Wait karta hai jab tak naye EC2 instance par SSM Agent Online na ho jaye
+      - name: Step 8 - Wait for SSM Agent Online
+        run: |
+          set -euo pipefail
+          echo "Waiting for SSM agent to be Online on $instance_id..."
+          for i in $(seq 1 30); do
+            STATUS=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$instance_id" \
+              --query "InstanceInformationList[0].PingStatus" \
+              --output text 2>/dev/null || echo "None")
+
+            echo "Attempt $i/30: SSM status = $STATUS"
+            if [ "$STATUS" = "Online" ]; then
+              echo "$instance_id is Online in SSM!"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "ERROR: SSM agent did not come Online on $instance_id"
           exit 1
 
-      # =========================================================================
-      # STEP 9: SWITCH ALB LISTENER TRAFFIC TO NEW ENVIRONMENT
-      # =========================================================================
-      - name: Step 9 - Switch ALB Traffic to ${{ steps.bg-detect.outputs.target_color }}
+      # STEP 9: SSM + curl se private EC2 par latest employee.jar download karta hai,
+      # backup aur IST version.txt update karta hai, aur service restart karke health check karta hai
+      - name: Step 9 - Deploy Latest JAR via SSM (Pre-signed URL + curl)
+        env:
+          PRESIGNED_URL: ${{ steps.s3.outputs.presigned_url }}
         run: |
           set -euo pipefail
-          LISTENER_ARN="${{ steps.bg-detect.outputs.listener_arn }}"
-          TARGET_TG_ARN="${{ steps.bg-detect.outputs.target_tg_arn }}"
+          DEPLOY_TIME=$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S IST')
+          COMMIT_SHA="${GITHUB_SHA::7}"
 
-          echo "Switching ALB Listener traffic to ${{ steps.bg-detect.outputs.target_color }}..."
+          echo "Sending deployment command via SSM to $instance_id..."
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$instance_id" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Blue/Green Deploy ${COMMIT_SHA} via Pre-signed URL" \
+            --parameters commands="[
+              \"set -euo pipefail\",
+              \"mkdir -p /opt/santosh-api/app /opt/santosh-api/backup /opt/santosh-api/logs\",
+              \"if [ -f /opt/santosh-api/app/employee.jar ]; then cp /opt/santosh-api/app/employee.jar /opt/santosh-api/backup/employee.jar.bak; fi\",
+              \"if [ -f /opt/santosh-api/app/version.txt ]; then cp /opt/santosh-api/app/version.txt /opt/santosh-api/app/version.txt.previous; fi\",
+              \"curl -fsSL '${PRESIGNED_URL}' -o /opt/santosh-api/app/employee.jar.new\",
+              \"mv /opt/santosh-api/app/employee.jar.new /opt/santosh-api/app/employee.jar\",
+              \"echo '${DEPLOY_TIME} | commit: ${COMMIT_SHA}' > /opt/santosh-api/app/version.txt\",
+              \"systemctl daemon-reload\",
+              \"systemctl restart santosh-api.service\",
+              \"for i in \$(seq 1 24); do if curl --fail --silent http://localhost:8084/actuator/health | grep -Eq '\\\"status\\\"[[:space:]]*:[[:space:]]*\\\"UP\\\"'; then echo 'Employee API UP!'; exit 0; fi; sleep 5; done; echo 'ERROR: Health check failed'; exit 1\"
+            ]" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+          aws ssm wait command-executed --command-id "$COMMAND_ID" --instance-id "$instance_id"
+          echo "Latest JAR deployed and healthy on $instance_id!"
+
+      # STEP 10: Wait karta hai jab tak ALB Target Group naye instance ko 'healthy' na dikhaye
+      - name: Step 10 - Wait for ALB Target Group Health Check
+        env:
+          TARGET_TG_ARN: ${{ steps.target.outputs.target_tg_arn }}
+          TARGET_ENV: ${{ steps.target.outputs.target_env }}
+        run: |
+          set -euo pipefail
+          echo "Waiting for $TARGET_ENV target group to report healthy..."
+          for i in $(seq 1 24); do
+            HEALTH=$(aws elbv2 describe-target-health \
+              --target-group-arn "$TARGET_TG_ARN" \
+              --query "TargetHealthDescriptions[?Target.Id=='$instance_id'].TargetHealth.State | [0]" \
+              --output text)
+
+            echo "Attempt $i/24: $instance_id ALB health = $HEALTH"
+            if [ "$HEALTH" = "healthy" ]; then
+              echo "Target $instance_id is HEALTHY in $TARGET_ENV!"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "ERROR: Target $instance_id did not become healthy in ALB."
+          exit 1
+
+      # STEP 11: Live user traffic ko purane environment se hatakar naye (healthy) environment par switch karta hai
+      - name: Step 11 - Switch ALB Listener Traffic to Target Environment
+        env:
+          LISTENER_ARN: ${{ steps.target.outputs.listener_arn }}
+          TARGET_TG_ARN: ${{ steps.target.outputs.target_tg_arn }}
+          TARGET_ENV: ${{ steps.target.outputs.target_env }}
+        run: |
+          set -euo pipefail
+          echo "Switching ALB Listener traffic to $TARGET_ENV..."
           aws elbv2 modify-listener \
             --listener-arn "$LISTENER_ARN" \
-            --default-actions "Type=forward,TargetGroupArn=${TARGET_TG_ARN}"
+            --default-actions Type=forward,TargetGroupArn="$TARGET_TG_ARN"
+          echo "LIVE TRAFFIC SWITCHED TO $TARGET_ENV!"
 
-          echo "LIVE TRAFFIC SWITCHED TO ${{ steps.bg-detect.outputs.target_color }}!"
-
-      # =========================================================================
-      # STEP 10: SCALE DOWN OLD ASG TO 0 (Cost Saving)
-      # =========================================================================
-      - name: Step 10 - Scale Down Old ASG (${{ steps.bg-detect.outputs.old_asg }})
+      # STEP 12: 15 second drain wait karke purane ASG ko Desired=0 kar deta hai (zero downtime + cost saving)
+      - name: Step 12 - Drain & Scale Down Old ASG
+        env:
+          OLD_ASG: ${{ steps.target.outputs.old_asg }}
         run: |
           set -euo pipefail
-          OLD_ASG="${{ steps.bg-detect.outputs.old_asg }}"
-
           echo "Waiting 15 seconds for in-flight requests to drain..."
           sleep 15
-
           echo "Scaling down old ASG ($OLD_ASG) to Desired=0..."
-          aws autoscaling update-auto-scaling-group \
+          aws autoscaling set-desired-capacity \
             --auto-scaling-group-name "$OLD_ASG" \
             --desired-capacity 0
-
-          echo "Blue/Green Deployment COMPLETE at $(TZ='Asia/Kolkata' date '+%Y-%m-%d %I:%M:%S %p IST')!"
+          echo "Blue/Green Deployment COMPLETE at $(TZ=Asia/Kolkata date '+%Y-%m-%d %I:%M:%S %p IST')!"
