@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Employee Management System</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen antialiased">
+
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-5">
+    <!-- Header -->
+    <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="h-10 w-10 rounded-xl bg-blue-600 text-white flex items-center justify-center font-semibold text-sm shadow-sm">
+          EM
+        </div>
+        <div>
+          <h1 class="text-xl font-bold tracking-tight text-slate-900">Employee Management System</h1>
+          <p class="text-xs text-slate-500">Dashboard / Employees</p>
+        </div>
+      </div>
+      <button type="button" onclick="openModal('create')"
+        class="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-blue-700 transition">
+        <span>+</span>
+        <span>Add Employee</span>
+      </button>
+    </header>
+
+    <!-- Search & Filters -->
+    <section class="flex flex-col md:flex-row gap-3">
+      <input id="searchInput" type="text" placeholder="Search by name, email, designation, or ID..."
+        oninput="applyFilters()"
+        class="flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm shadow-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+      <select id="deptFilter" onchange="applyFilters()"
+        class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:outline-none">
+        <option value="">All Departments</option>
+      </select>
+      <select id="typeFilter" onchange="applyFilters()"
+        class="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:outline-none">
+        <option value="">All Employment Types</option>
+        <option value="FULL_TIME">Full-Time</option>
+        <option value="PART_TIME">Part-Time</option>
+        <option value="CONTRACT">Contract</option>
+        <option value="INTERN">Intern</option>
+      </select>
+      <button type="button" onclick="loadEmployees()"
+        class="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 shadow-sm">
+        Refresh
+      </button>
+    </section>
+
+    <!-- Summary Cards -->
+    <section class="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+      <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <p class="text-xs font-medium text-slate-500">Total Employees</p>
+        <p id="statTotal" class="mt-1 text-2xl font-bold text-slate-900">0</p>
+      </div>
+      <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <p class="text-xs font-medium text-slate-500">Departments</p>
+        <p id="statDepts" class="mt-1 text-2xl font-bold text-slate-900">0</p>
+      </div>
+      <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <p class="text-xs font-medium text-slate-500">Average Salary</p>
+        <p id="statAvgSalary" class="mt-1 text-2xl font-bold text-slate-900">₹0</p>
+      </div>
+      <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <p class="text-xs font-medium text-slate-500">Full-Time Ratio</p>
+        <p id="statFullTime" class="mt-1 text-2xl font-bold text-slate-900">0%</p>
+      </div>
+    </section>
+
+    <!-- Directory Table -->
+    <section class="rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+      <div class="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
+        <h2 class="text-sm font-semibold text-slate-900">Employee Directory</h2>
+        <span id="rowCount" class="text-xs text-slate-500">0 records</span>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr class="border-b border-slate-100 bg-slate-50/70 text-xs font-semibold uppercase tracking-wide text-slate-500">
+              <th class="px-5 py-3">ID</th>
+              <th class="px-5 py-3">Employee</th>
+              <th class="px-5 py-3">Department &amp; Role</th>
+              <th class="px-5 py-3">Type</th>
+              <th class="px-5 py-3">Location</th>
+              <th class="px-5 py-3">Salary</th>
+              <th class="px-5 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="employeeTableBody" class="divide-y divide-slate-100 text-sm">
+            <tr>
+              <td colspan="7" class="px-5 py-10 text-center text-slate-400">Loading employees...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <!-- Centered Reusable Modal Popup (View / Save / Update) -->
+  <div id="empModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
+    <div class="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white shadow-2xl overflow-hidden">
+      <!-- Modal Header -->
+      <div class="flex items-center justify-between border-b border-slate-100 px-6 py-4">
+        <div class="flex items-center gap-2.5">
+          <h2 id="modalTitle" class="text-lg font-semibold text-slate-900">Employee Details</h2>
+          <span id="modalIdBadge" class="hidden rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700"></span>
+        </div>
+        <button type="button" onclick="closeModal()" aria-label="Close"
+          class="h-8 w-8 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 text-xl leading-none">&times;</button>
+      </div>
+
+      <!-- Modal Body -->
+      <form id="empForm" onsubmit="handleSubmit(event)" class="overflow-y-auto px-6 py-5 space-y-5">
+        <p id="modalError" class="hidden rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700"></p>
+
+        <!-- Basic Info -->
+        <div>
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-3">Basic Info</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Full Name *</label>
+              <input name="name" type="text" required minlength="2" placeholder="e.g. Priya Sharma"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Gender *</label>
+              <select name="gender" required
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100">
+                <option value="">Select gender</option>
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+                <option value="Other">Other</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Age *</label>
+              <input name="age" type="number" min="18" max="100" required placeholder="26"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Phone *</label>
+              <input name="phone" type="tel" required placeholder="+91 9876543210"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs font-medium text-slate-600 mb-1">Email *</label>
+              <input name="email" type="email" required placeholder="priya.sharma@company.in"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Location -->
+        <div>
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-3">Location</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div class="sm:col-span-3">
+              <label class="block text-xs font-medium text-slate-600 mb-1">Address *</label>
+              <textarea name="address" rows="2" required placeholder="House/Flat no., Street, Locality"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"></textarea>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">City *</label>
+              <input name="city" type="text" required placeholder="Patna"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Country *</label>
+              <input name="country" type="text" required value="India" placeholder="India"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Postal Code *</label>
+              <input name="postalcode" type="text" required placeholder="800001"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Job Details -->
+        <div>
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-3">Job Details</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Department *</label>
+              <input name="department" type="text" list="departmentSuggestions" required placeholder="Engineering"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+              <datalist id="departmentSuggestions">
+                <option value="Engineering"></option>
+                <option value="HR"></option>
+                <option value="Finance"></option>
+                <option value="Sales"></option>
+                <option value="Operations"></option>
+              </datalist>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Designation *</label>
+              <input name="designation" type="text" required placeholder="Backend Developer"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Salary (₹) *</label>
+              <input name="salary" type="number" step="0.01" min="0" required placeholder="75000"
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Date of Joining *</label>
+              <input name="dateOfJoining" type="date" required
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100" />
+            </div>
+            <div class="sm:col-span-2">
+              <label class="block text-xs font-medium text-slate-600 mb-1">Employment Type *</label>
+              <select name="employmentType" required
+                class="field w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100">
+                <option value="FULL_TIME">Full-Time</option>
+                <option value="PART_TIME">Part-Time</option>
+                <option value="CONTRACT">Contract</option>
+                <option value="INTERN">Intern</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </form>
+
+      <!-- Modal Footer -->
+      <div id="modalFooter" class="flex items-center justify-between border-t border-slate-100 bg-slate-50 px-6 py-3.5"></div>
+    </div>
+  </div>
+
+  <!-- Delete Confirmation Popup -->
+  <div id="deleteModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
+    <div class="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl space-y-4">
+      <div>
+        <h3 class="text-base font-semibold text-slate-900">Delete Employee</h3>
+        <p id="deleteMsg" class="mt-1 text-sm text-slate-600">Are you sure you want to delete this employee?</p>
+      </div>
+      <div class="flex justify-end gap-2">
+        <button type="button" onclick="closeDeleteModal()"
+          class="rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50">Cancel</button>
+        <button type="button" id="confirmDeleteBtn" onclick="confirmDelete()"
+          class="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 hidden rounded-xl px-4 py-3 text-sm font-medium text-white shadow-lg"></div>
+
+  <script>
+    const ENDPOINTS = {
+      list: "/all",                    // CHANGE: EmployeeController ke @GetMapping("/all") se connected
+      byId: (id) => `/${id}`,          // CHANGE: Single record fetch (@GetMapping("/{id}") ya fallback list)
+      save: "/save",                   // CHANGE: EmployeeController ke @PostMapping("/save") se connected
+      update: (id) => `/update/${id}`, // CHANGE: EmployeeController ke @PutMapping("/update/{id}") se connected
+      remove: (id) => `/del/${id}`     // CHANGE: EmployeeController ke @DeleteMapping("/del/{id}") se connected
+    };
+
+    let employees = [];
+    let currentMode = "view";
+    let currentId = null;
+    let pendingDeleteId = null;
+
+    const inr = new Intl.NumberFormat("en-IN", {
+      style: "currency",
+      currency: "INR",
+      maximumFractionDigits: 0
+    });
+
+    const empModal = document.getElementById("empModal");
+    const deleteModal = document.getElementById("deleteModal");
+    const empForm = document.getElementById("empForm");
+    const modalTitle = document.getElementById("modalTitle");
+    const modalIdBadge = document.getElementById("modalIdBadge");
+    const modalFooter = document.getElementById("modalFooter");
+    const modalError = document.getElementById("modalError");
+
+    function escapeHtml(val) {
+      return String(val ?? "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
+      }[ch]));
+    }
+
+    function showToast(message, isError = false) {
+      const toast = document.getElementById("toast");
+      toast.textContent = message;
+      toast.className = `fixed bottom-5 right-5 z-50 rounded-xl px-4 py-3 text-sm font-medium text-white shadow-lg ${
+        isError ? "bg-red-600" : "bg-emerald-600"
+      }`;
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => toast.classList.add("hidden"), 3000);
+    }
+
+    function normalizeType(type) {
+      const raw = String(type ?? "").trim().toUpperCase().replace(/[\s-]+/g, "_");
+      return raw || "FULL_TIME";
+    }
+
+    function typeBadge(type) {
+      const key = normalizeType(type);
+      const map = {
+        FULL_TIME: ["Full-Time", "bg-emerald-50 text-emerald-700 border-emerald-200"],
+        PART_TIME: ["Part-Time", "bg-blue-50 text-blue-700 border-blue-200"],
+        CONTRACT: ["Contract", "bg-amber-50 text-amber-700 border-amber-200"],
+        INTERN: ["Intern", "bg-purple-50 text-purple-700 border-purple-200"]
+      };
+      const [label, cls] = map[key] || [type || "-", "bg-slate-100 text-slate-700 border-slate-200"];
+      return `<span class="inline-flex rounded-full border px-2.5 py-0.5 text-xs font-medium ${cls}">${escapeHtml(label)}</span>`;
+    }
+
+    function initials(name) {
+      const parts = String(name ?? "").trim().split(/\s+/).filter(Boolean);
+      return ((parts[0]?.[0] || "") + (parts[1]?.[0] || "")).toUpperCase() || "EM";
+    }
+
+    async function loadEmployees() {
+      const tbody = document.getElementById("employeeTableBody");
+      try {
+        const res = await fetch(ENDPOINTS.list);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        employees = Array.isArray(data) ? data : (Array.isArray(data.content) ? data.content : []);
+        populateDepartmentFilter();
+        updateStats();
+        applyFilters();
+      } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="7" class="px-5 py-10 text-center text-red-600">Failed to load employees from ${escapeHtml(ENDPOINTS.list)} (${escapeHtml(err.message)})</td></tr>`;
+      }
+    }
+
+    function populateDepartmentFilter() {
+      const select = document.getElementById("deptFilter");
+      const current = select.value;
+      const depts = [...new Set(employees.map((e) => e.department).filter(Boolean))].sort();
+      select.innerHTML = `<option value="">All Departments</option>` +
+        depts.map((d) => `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`).join("");
+      select.value = depts.includes(current) ? current : "";
+    }
+
+    function updateStats() {
+      const total = employees.length;
+      const depts = new Set(employees.map((e) => e.department).filter(Boolean)).size;
+      const avg = total ? employees.reduce((sum, e) => sum + (Number(e.salary) || 0), 0) / total : 0;
+      const ft = employees.filter((e) => normalizeType(e.employmentType) === "FULL_TIME").length;
+      const ftRatio = total ? Math.round((ft / total) * 100) : 0;
+
+      document.getElementById("statTotal").textContent = total;
+      document.getElementById("statDepts").textContent = depts;
+      document.getElementById("statAvgSalary").textContent = inr.format(avg);
+      document.getElementById("statFullTime").textContent = `${ftRatio}%`;
+    }
+
+    function applyFilters() {
+        const q = document.getElementById("searchInput").value.trim().toLowerCase();
+        const dept = document.getElementById("deptFilter").value;
+        const type = document.getElementById("typeFilter").value;
+        const isNumericQuery = /^\d+$/.test(q); // CHANGE: Check kiya ki search box me sirf number (ID) dala gaya hai ya text
+
+        const filtered = employees.filter((e) => {
+          const matchesQuery = !q || (isNumericQuery
+            ? String(e.id ?? "") === q // CHANGE: Number search par sirf exact ID match karega (1 dalne par sirf #1 aayega, email/naam me '1' wale ya #10/#13 nahi)
+            : [e.name, e.email, e.designation, e.city] // CHANGE: Text search par sirf name, email, designation aur city me dhoondhega
+                .some((v) => String(v ?? "").toLowerCase().includes(q)));
+          const matchesDept = !dept || e.department === dept;
+          const matchesType = !type || normalizeType(e.employmentType) === type;
+          return matchesQuery && matchesDept && matchesType;
+        });
+
+        renderTable(filtered);
+      }
+
+    function renderTable(list) {
+      const tbody = document.getElementById("employeeTableBody");
+      document.getElementById("rowCount").textContent = `${list.length} record${list.length === 1 ? "" : "s"}`;
+
+      if (!list.length) {
+        tbody.innerHTML = `<tr><td colspan="7" class="px-5 py-10 text-center text-slate-400">No employees found.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = list.map((e) => {
+        const idNum = Number(e.id);
+        return `
+          <tr onclick="openModal('view', ${idNum})" class="hover:bg-slate-50/90 cursor-pointer transition">
+            <td class="px-5 py-3.5 font-mono text-xs text-slate-500">#${escapeHtml(e.id)}</td>
+            <td class="px-5 py-3.5">
+              <div class="flex items-center gap-3">
+                <div class="h-8 w-8 rounded-full bg-blue-50 text-blue-700 flex items-center justify-center text-xs font-semibold shrink-0">
+                  ${escapeHtml(initials(e.name))}
+                </div>
+                <div>
+                  <div class="font-medium text-slate-900">${escapeHtml(e.name)}</div>
+                  <div class="text-xs text-slate-500">${escapeHtml(e.email)}</div>
+                </div>
+              </div>
+            </td>
+            <td class="px-5 py-3.5">
+              <div class="font-medium text-slate-800">${escapeHtml(e.department)}</div>
+              <div class="text-xs text-slate-500">${escapeHtml(e.designation)}</div>
+            </td>
+            <td class="px-5 py-3.5">${typeBadge(e.employmentType)}</td>
+            <td class="px-5 py-3.5 text-slate-600">${escapeHtml([e.city, e.country].filter(Boolean).join(", "))}</td>
+            <td class="px-5 py-3.5 font-medium text-slate-900">${escapeHtml(inr.format(Number(e.salary) || 0))}</td>
+            <td class="px-5 py-3.5 text-right whitespace-nowrap" onclick="event.stopPropagation()">
+              <button type="button" onclick="openModal('view', ${idNum})"
+                class="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100">View</button>
+              <button type="button" onclick="openModal('edit', ${idNum})"
+                class="ml-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100">Edit</button>
+              <button type="button" onclick="askDelete(${idNum})"
+                class="ml-1 rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100">Delete</button>
+            </td>
+          </tr>`;
+      }).join("");
+    }
+
+    async function openModal(mode, id = null) {
+      currentMode = mode;
+      currentId = id;
+      modalError.classList.add("hidden");
+      empForm.reset();
+
+      if (mode === "view" || mode === "edit") {
+        let emp = employees.find((item) => Number(item.id) === Number(id));
+        try {
+          const res = await fetch(ENDPOINTS.byId(id));
+          if (res.ok) {
+            emp = await res.json();
+          } else if (!emp) {
+            showToast("Employee not found", true);
+            return;
+          }
+        } catch (_) {
+          if (!emp) {
+            showToast("Unable to load employee details", true);
+            return;
+          }
+        }
+
+        Object.keys(emp).forEach((key) => {
+          const input = empForm.elements[key];
+          if (!input) return;
+          if (key === "employmentType") {
+            input.value = normalizeType(emp[key]);
+          } else if (key === "gender") { // CHANGE: Backend me lowercase/uppercase gender value ho to matching option select karega
+            const match = [...input.options].find((o) => o.value.toLowerCase() === String(emp[key] ?? "").toLowerCase());
+            input.value = match ? match.value : "";
+          } else {
+            input.value = emp[key] ?? "";
+          }
+        });
+        modalIdBadge.textContent = `#${emp.id}`;
+        modalIdBadge.classList.remove("hidden");
+      } else {
+        empForm.elements.country.value = "India";
+        modalIdBadge.classList.add("hidden");
+      }
+
+      const isView = mode === "view";
+      empForm.querySelectorAll(".field").forEach((el) => {
+        el.disabled = isView;
+        el.classList.toggle("bg-slate-50", isView);
+        el.classList.toggle("text-slate-700", isView);
+      });
+
+      if (mode === "view") {
+        modalTitle.textContent = "Employee Details";
+        modalFooter.innerHTML = `
+          <button type="button" onclick="askDelete(${Number(id)})"
+            class="rounded-lg border border-red-200 px-3.5 py-2 text-sm font-medium text-red-600 hover:bg-red-50">Delete</button>
+          <div class="flex gap-2">
+            <button type="button" onclick="closeModal()"
+              class="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">Close</button>
+            <button type="button" onclick="openModal('edit', ${Number(id)})"
+              class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700">Edit Employee</button>
+          </div>`;
+      } else if (mode === "create") {
+        modalTitle.textContent = "Add New Employee";
+        modalFooter.innerHTML = `
+          <span></span>
+          <div class="flex gap-2">
+            <button type="button" onclick="closeModal()"
+              class="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">Cancel</button>
+            <button type="submit" form="empForm" id="submitBtn"
+              class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700">Save Employee</button>
+          </div>`;
+      } else {
+        modalTitle.textContent = "Update Employee";
+        modalFooter.innerHTML = `
+          <button type="button" onclick="closeModal()"
+            class="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">Cancel</button>
+          <button type="submit" form="empForm" id="submitBtn"
+            class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700">Update Employee</button>`;
+      }
+
+      empModal.classList.remove("hidden");
+      empModal.classList.add("flex");
+      document.body.style.overflow = "hidden";
+    }
+
+    function closeModal() {
+      empModal.classList.add("hidden");
+      empModal.classList.remove("flex");
+      if (deleteModal.classList.contains("hidden")) {
+        document.body.style.overflow = "";
+      }
+    }
+
+    async function handleSubmit(e) {
+      e.preventDefault();
+      modalError.classList.add("hidden");
+      const btn = document.getElementById("submitBtn");
+      btn.disabled = true;
+
+      const raw = Object.fromEntries(new FormData(empForm).entries());
+      const payload = {
+        name: raw.name.trim(),
+        gender: raw.gender,
+        age: parseInt(raw.age, 10),
+        phone: raw.phone.trim(),
+        email: raw.email.trim(),
+        city: raw.city.trim(),
+        country: raw.country.trim(),
+        address: raw.address.trim(),
+        postalcode: String(raw.postalcode).trim(),
+        department: raw.department.trim(),
+        designation: raw.designation.trim(),
+        salary: parseFloat(raw.salary),
+        dateOfJoining: raw.dateOfJoining,
+        employmentType: raw.employmentType
+      };
+
+      const isEdit = currentMode === "edit";
+      if (isEdit) payload.id = Number(currentId); // CHANGE: Save par ID DB auto-generate karta hai, sirf Update par bheja
+
+      try {
+        const res = await fetch(isEdit ? ENDPOINTS.update(currentId) : ENDPOINTS.save, {
+          method: isEdit ? "PUT" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(text || `Request failed (${res.status})`);
+        }
+        const serverMsg = isEdit
+          ? "Employee updated successfully"
+          : ((await res.text()).trim() || "Employee saved successfully");
+        closeModal();
+        showToast(serverMsg);
+        await loadEmployees();
+      } catch (err) {
+        modalError.textContent = err.message;
+        modalError.classList.remove("hidden");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function askDelete(id) {
+      pendingDeleteId = id;
+      const emp = employees.find((item) => Number(item.id) === Number(id));
+      document.getElementById("deleteMsg").textContent = emp
+        ? `Delete ${emp.name} (#${emp.id}) permanently?`
+        : `Delete employee #${id} permanently?`;
+      deleteModal.classList.remove("hidden");
+      deleteModal.classList.add("flex");
+      document.body.style.overflow = "hidden";
+    }
+
+    function closeDeleteModal() {
+      pendingDeleteId = null;
+      deleteModal.classList.add("hidden");
+      deleteModal.classList.remove("flex");
+      if (empModal.classList.contains("hidden")) {
+        document.body.style.overflow = "";
+      }
+    }
+
+    async function confirmDelete() {
+      if (pendingDeleteId == null) return;
+      const btn = document.getElementById("confirmDeleteBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch(ENDPOINTS.remove(pendingDeleteId), { method: "DELETE" });
+        if (!res.ok) throw new Error(`Delete failed (${res.status})`);
+        const msg = (await res.text()).trim() || "Employee deleted";
+        closeDeleteModal();
+        closeModal();
+        showToast(msg);
+        await loadEmployees();
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    empModal.addEventListener("click", (e) => {
+      if (e.target === empModal) closeModal();
+    });
+    deleteModal.addEventListener("click", (e) => {
+      if (e.target === deleteModal) closeDeleteModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (!deleteModal.classList.contains("hidden")) {
+        closeDeleteModal();
+      } else if (!empModal.classList.contains("hidden")) {
+        closeModal();
+      }
+    });
+
+    loadEmployees();
+  </script>
+</body>
+</html>
