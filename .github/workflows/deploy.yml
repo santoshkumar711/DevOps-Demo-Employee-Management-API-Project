@@ -10,6 +10,7 @@ env:
   AWS_REGION: ap-southeast-2
   S3_BUCKET: santosh-employee-app-2026
   S3_KEY: github-actions/employee.jar
+  S3_VERSION_KEY: github-actions/version.txt
   ALB_NAME: santosh-employee-alb
   TG_BLUE_NAME: TG-BLUE
   TG_GREEN_NAME: TG-GREEN
@@ -33,7 +34,7 @@ jobs:
           java-version: '17'
           cache: maven
 
-      # STEP 3: Maven se build karke employee.jar banata hai
+      # STEP 3: Maven build (fail hua toh pipeline yahi ruk jayegi)
       - name: Step 3 - Build Spring Boot JAR
         run: |
           set -euo pipefail
@@ -41,7 +42,7 @@ jobs:
           JAR_FILE=$(ls target/*.jar | grep -v 'original-' | head -n 1)
           cp "$JAR_FILE" employee.jar
 
-      # STEP 4: GitHub Secrets se AWS account mein login karta hai
+      # STEP 4: AWS Login
       - name: Step 4 - Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -49,16 +50,19 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # STEP 5: Nayi employee.jar ko S3 bucket mein upload karta hai
-      # (Launch Template User Data ise FREE S3 Gateway Endpoint se curl karke download karega)
-      - name: Step 5 - Upload Latest JAR to S3
+      # STEP 5: Nayi JAR + Git Commit ID & IST Time wali version.txt upload karta hai
+      - name: Step 5 - Upload Latest JAR & Version Metadata to S3
         run: |
           set -euo pipefail
-          aws s3 cp employee.jar "s3://${S3_BUCKET}/${S3_KEY}"
-          echo "Uploaded s3://${S3_BUCKET}/${S3_KEY} successfully!"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          DEPLOY_TIME="$(TZ='Asia/Kolkata' date '+%Y-%m-%d %I:%M:%S %p IST')"
+          printf "Commit: %s\nDeployed: %s\n" "$SHORT_SHA" "$DEPLOY_TIME" > version.txt
 
-      # STEP 6: Check karta hai ki ALB ka live traffic BLUE par hai ya GREEN par,
-      # aur dusre (inactive) ASG ko target select karta hai
+          aws s3 cp employee.jar "s3://${S3_BUCKET}/${S3_KEY}"
+          aws s3 cp version.txt "s3://${S3_BUCKET}/${S3_VERSION_KEY}"
+          echo "Uploaded JAR and version.txt (Commit: $SHORT_SHA, Time: $DEPLOY_TIME)!"
+
+      # STEP 6: Live environment detect karta hai aur inactive ko target banata hai
       - name: Step 6 - Detect Active & Target Environment (BLUE/GREEN)
         id: target
         run: |
@@ -97,15 +101,17 @@ jobs:
             echo "target_tg_arn=$BLUE_ARN" >> "$GITHUB_OUTPUT"
           fi
 
-      # STEP 7: Inactive ASG ko Desired=1 karta hai (User Data khud JAR download & restart karega)
-      # aur ALB Target Group mein 'healthy' hone ka wait karta hai
+      # STEP 7: Inactive ASG ko Desired=1 karta hai aur real ALB 'healthy' hone ka wait karta hai
       - name: Step 7 - Scale Up Target ASG & Wait for ALB Health Check
+        id: scale_up
         env:
           TARGET_ASG: ${{ steps.target.outputs.target_asg }}
           TARGET_TG_ARN: ${{ steps.target.outputs.target_tg_arn }}
           TARGET_ENV: ${{ steps.target.outputs.target_env }}
         run: |
           set -euo pipefail
+          echo "started=true" >> "$GITHUB_OUTPUT"
+
           echo "Scaling up $TARGET_ENV ($TARGET_ASG) to Desired=1..."
           aws autoscaling set-desired-capacity \
             --auto-scaling-group-name "$TARGET_ASG" \
@@ -144,13 +150,12 @@ jobs:
             sleep 5
           done
 
-          echo "ERROR: Target did not become healthy. Scaling $TARGET_ASG back to 0..."
-          aws autoscaling set-desired-capacity --auto-scaling-group-name "$TARGET_ASG" --desired-capacity 0
+          echo "ERROR: Target did not become healthy."
           exit 1
 
-      # STEP 8: Healthy hote hi ALB traffic naye environment par switch karta hai
-      # aur 15 sec baad purane ASG ko Desired=0 kar deta hai (zero downtime + cost saving)
+      # STEP 8: Healthy hote hi ALB traffic switch karta hai aur purane ASG ko Desired=0 karta hai
       - name: Step 8 - Switch ALB Traffic & Scale Down Old ASG
+        id: switch
         env:
           LISTENER_ARN: ${{ steps.target.outputs.listener_arn }}
           TARGET_TG_ARN: ${{ steps.target.outputs.target_tg_arn }}
@@ -163,6 +168,8 @@ jobs:
             --listener-arn "$LISTENER_ARN" \
             --default-actions Type=forward,TargetGroupArn="$TARGET_TG_ARN"
 
+          echo "switched=true" >> "$GITHUB_OUTPUT"
+
           echo "Waiting 15 seconds for in-flight requests to drain..."
           sleep 15
 
@@ -172,3 +179,18 @@ jobs:
             --desired-capacity 0
 
           echo "Blue/Green Deployment COMPLETE at $(TZ=Asia/Kolkata date '+%Y-%m-%d %I:%M:%S %p IST')!"
+
+      # ROLLBACK / SAFETY CLEANUP: Agar Step 7 start hone ke baad aur traffic switch hone se pehle
+      # kuch bhi FAIL ya CANCEL ho jaye, toh naye TARGET_ASG ko apne aap Desired=0 kar dega
+      - name: Safety Rollback - Scale Down Failed Target ASG
+        if: (failure() || cancelled()) && steps.scale_up.outputs.started == 'true' && steps.switch.outputs.switched != 'true'
+        env:
+          TARGET_ASG: ${{ steps.target.outputs.target_asg }}
+          TARGET_ENV: ${{ steps.target.outputs.target_env }}
+        run: |
+          echo "Deployment failed or was cancelled before traffic switch!"
+          echo "Rolling back: Scaling $TARGET_ENV ($TARGET_ASG) back to Desired=0..."
+          aws autoscaling set-desired-capacity \
+            --auto-scaling-group-name "$TARGET_ASG" \
+            --desired-capacity 0
+          echo "Rollback complete. Live environment was NOT touched."
