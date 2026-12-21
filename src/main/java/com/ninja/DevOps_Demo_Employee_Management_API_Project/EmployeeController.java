@@ -35,7 +35,7 @@ public class EmployeeController {
 		logger.error("logger test error");
 		logger.debug("logger test debug");
 		logger.trace("logger test trace");
-		return "This is employee app where deploy in AWS by Github action by using blue green deployment";
+		return "This is employee app where deploy in AWS by Github action by using blue green deployment by santosh";
 	}
 
 	@PostMapping("/save")
